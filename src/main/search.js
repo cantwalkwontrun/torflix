@@ -7,13 +7,17 @@
 // are asked gently.
 
 import { EventEmitter } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { kindOfCategoryIds, parseQuality, rank, reason, watchScore } from '../shared/quality.js';
+import { matchesAudioLanguage, releaseAudioLanguages } from '../shared/languages.js';
+import { indexEnabled, indexScope } from '../shared/index-providers.js';
 import { userAgent as torflixUserAgent } from '../shared/meta/util.js';
-import { SOURCES } from './indexers.js';
+import { magnetHash, SOURCES } from './indexers.js';
 
 const PROGRESS_INTERVAL_MS = 150;
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const MAX_QUERY_LENGTH = 200;
+const MAX_CATALOGUE_HASHES = 1_000;
 /** Least time between the starts of two requests to one host. */
 const HOST_GAP_MS = 350;
 
@@ -52,8 +56,8 @@ function candidate(raw, indexerName) {
   if (!title) return null;
   const ids = categoryIds(raw.categories);
   const infoHash = strOrNull(raw.infohash, 40);
-  const hash = infoHash && HASH_RE.test(infoHash) ? infoHash.toLowerCase() : null;
   const magnet = strOrNull(raw.magnet, 8192);
+  const hash = infoHash && HASH_RE.test(infoHash) ? infoHash.toLowerCase() : magnetHash(magnet);
   const magnetOk = magnet && /^magnet:\?/i.test(magnet) ? magnet : hash ? `magnet:?xt=urn:btih:${hash}&dn=${encodeURIComponent(title)}` : null;
   const download = httpsOnly(raw.download);
   if (!magnetOk && !download) return null;
@@ -61,10 +65,11 @@ function candidate(raw, indexerName) {
   const seeders = suspicious ? null : numOrNull(raw.seeders);
   return {
     title,
+    audioLanguages: releaseAudioLanguages(title),
     sizeBytes: numOrNull(raw.size),
     seeders,
     peers: numOrNull(raw.peers),
-    key: hash ?? `download:${download}`,
+    key: hash ?? (download ? `download:${download}` : magnetOk),
     link: magnetOk ?? download,
     magnet: magnetOk,
     infoHash: hash,
@@ -82,13 +87,15 @@ function candidate(raw, indexerName) {
 }
 
 class Search extends EventEmitter {
-  constructor({ id, query, categories, hideAdult, limit, audioConverts = false }) {
+  constructor({ id, query, categories, hideAdult, limit, audioLanguage, providerScope, audioConverts = false }) {
     super();
     this.id = id;
     this.query = query;
     this.categories = categories;
     this.hideAdult = hideAdult;
     this.limit = limit;
+    this.audioLanguage = audioLanguage;
+    this.providerScope = providerScope;
     this.audioConverts = audioConverts;
     this.controller = new AbortController();
     /** @type {Map<string, any>} merged by key */
@@ -119,6 +126,7 @@ class Search extends EventEmitter {
         continue;
       }
       for (const name of c.indexers) if (!prev.indexers.includes(name)) prev.indexers.push(name);
+      for (const language of c.audioLanguages) if (!prev.audioLanguages.includes(language)) prev.audioLanguages.push(language);
       if ((c.seeders ?? -1) > (prev.seeders ?? -1)) {
         prev.seeders = c.seeders;
         prev.peers = c.peers;
@@ -135,10 +143,17 @@ class Search extends EventEmitter {
 
   /** The response as the UI sees it: ranked, with reasons and a best pick. */
   response() {
-    const results = [...this.found.values()].map((c) => {
+    const results = [];
+    let excludedAudioLanguage = 0;
+    for (const c of this.found.values()) {
       const quality = parseQuality(c.title, c.category, c.sizeBytes, kindOfCategoryIds(c.categoryIds), { audioConverts: this.audioConverts });
-      const r = {
+      if (!matchesAudioLanguage({ ...c, quality }, this.audioLanguage)) {
+        excludedAudioLanguage++;
+        continue;
+      }
+      results.push({
         title: c.title,
+        audioLanguages: [...c.audioLanguages],
         sizeBytes: c.sizeBytes,
         seeders: c.seeders,
         peers: c.peers,
@@ -158,12 +173,12 @@ class Search extends EventEmitter {
         reason: reason(c.seeders, quality),
         bestPick: false,
         watchScore: watchScore(c.seeders, c.peers, quality),
-      };
-      return r;
-    });
-    const ranked = rank(results, this.query);
+      });
+    }
+    const ranked = rank(results, this.query).slice(0, this.limit);
     for (const r of ranked) delete r.watchScore;
-    return { results: ranked, indexers: [...this.indexers], excludedAdult: this.excludedAdult };
+    return { results: ranked, indexers: [...this.indexers], excludedAdult: this.excludedAdult,
+      audioLanguage: this.audioLanguage, indexScope: this.providerScope, excludedAudioLanguage };
   }
 
   progress() {
@@ -189,6 +204,10 @@ class Search extends EventEmitter {
     } else if (!this.timer) {
       this.timer = setTimeout(() => this.notify(true), wait);
     }
+  }
+
+  get cacheable() {
+    return this.done && !this.controller.signal.aborted && this.error === null && this.indexers.every((source) => !source.error);
   }
 
   finish(error = null) {
@@ -220,6 +239,17 @@ export class SearchService {
     this.current = null;
     /** @type {Map<string, {at:number, search:Search}>} */
     this.cache = new Map();
+    this.browseOptionCache = new Map();
+    this.catalogueListings = new Map();
+    this.scopeController = new AbortController();
+    settings?.on?.('change', (current, previous) => {
+      if (indexScope(current?.search) === indexScope(previous?.search)) return;
+      this.cancel();
+      this.scopeController.abort();
+      this.scopeController = new AbortController();
+      this.quickPending.clear();
+      for (const [key, entry] of this.browseOptionCache) if (entry.pending) this.browseOptionCache.delete(key);
+    });
     /** When a request to each host last started, and the turn the next one waits for. */
     this.lastRequest = new Map();
     this.turns = new Map();
@@ -231,6 +261,18 @@ export class SearchService {
   /** Where progress goes: `(searchId, progress) => void`. */
   setSink(fn) {
     this.sink = fn;
+  }
+
+  get audioLanguage() {
+    return this.settings?.settings.search?.audioLanguage ?? '';
+  }
+
+  get providerScope() {
+    return indexScope(this.settings?.settings.search);
+  }
+
+  get activeSources() {
+    return this.sources.filter((s) => indexEnabled(this.settings?.settings.search, s.option));
   }
 
   cancel() {
@@ -248,7 +290,11 @@ export class SearchService {
     const cats = [...new Set(categories.filter((c) => Number.isInteger(c) && c > 0 && c < 200_000))].sort();
     this.cancel();
     const s = this.settings?.settings.search ?? { hideAdult: true, resultsPerSearch: 100 };
-    const cacheKey = JSON.stringify([text.toLowerCase(), cats, s.hideAdult, Boolean(this.audioConverts)]);
+    const sources = this.activeSources;
+    if (!sources.length) throw new SearchError('Enable a search index in Settings.');
+    const limit = s.resultsPerSearch;
+    const audioLanguage = this.audioLanguage;
+    const cacheKey = JSON.stringify([text.toLowerCase(), cats, limit, s.hideAdult, audioLanguage, Boolean(this.audioConverts), sources.map((source) => source.id)]);
     this.#evict();
     const hit = this.cache.get(cacheKey);
     const id = nextSearchId++;
@@ -257,13 +303,13 @@ export class SearchService {
       queueMicrotask(() => this.sink?.(id, { ...search.progress(), cached: true }));
       return id;
     }
-    const search = new Search({ id, query: text, categories: cats, hideAdult: s.hideAdult, limit: s.resultsPerSearch, audioConverts: this.audioConverts });
+    const search = new Search({ id, query: text, categories: cats, hideAdult: s.hideAdult, limit, audioLanguage, providerScope: this.providerScope, audioConverts: this.audioConverts });
     search.on('progress', (p) => this.sink?.(id, p));
     search.on('done', () => {
-      if (search.error === null || search.found.size > 0) this.cache.set(cacheKey, { at: Date.now(), search });
+      if (search.cacheable) this.cache.set(cacheKey, { at: Date.now(), search });
     });
     this.current = search;
-    this.#run(search).catch((err) => {
+    this.#run(search, sources).catch((err) => {
       if (!search.done) search.finish(describeError(err));
     });
     return id;
@@ -274,24 +320,38 @@ export class SearchService {
    * sources, never shown as progress, cached like any search. The user's running search is left
    * alone. Rejects (with a SearchError) only when no source answered.
    */
-  quick(query, { categories = [] } = {}) {
+  quick(query, { categories = [], signal } = {}) {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     const text = String(query ?? '').replace(/\s+/g, ' ').trim().slice(0, MAX_QUERY_LENGTH);
     if (!text) return Promise.reject(new Error('Empty search.'));
     const cats = [...new Set(categories.filter((c) => Number.isInteger(c) && c > 0 && c < 200_000))].sort();
     const s = this.settings?.settings.search ?? { hideAdult: true, resultsPerSearch: 100 };
-    const cacheKey = JSON.stringify([text.toLowerCase(), cats, s.hideAdult, Boolean(this.audioConverts)]);
+    const sources = this.activeSources;
+    if (!sources.length) return Promise.reject(new SearchError('Enable a search index in Settings.'));
+    const limit = Math.max(100, s.resultsPerSearch);
+    const audioLanguage = this.audioLanguage;
+    const cacheKey = JSON.stringify([text.toLowerCase(), cats, limit, s.hideAdult, audioLanguage, Boolean(this.audioConverts), sources.map((source) => source.id)]);
     this.#evict();
     const hit = this.cache.get(cacheKey);
     if (hit) return Promise.resolve(hit.search.response());
-    if (this.quickPending.has(cacheKey)) return this.quickPending.get(cacheKey);
-    const search = new Search({ id: 0, query: text, categories: cats, hideAdult: s.hideAdult, limit: Math.max(100, s.resultsPerSearch), audioConverts: this.audioConverts });
+    // A cancellable Browse request must not cancel an independent title-page lookup.
+    if (!signal && this.quickPending.has(cacheKey)) return this.quickPending.get(cacheKey);
+    const search = new Search({ id: 0, query: text, categories: cats, hideAdult: s.hideAdult, limit, audioLanguage, providerScope: this.providerScope, audioConverts: this.audioConverts });
+    const abort = () => search.cancel();
+    const active = this.scopeController.signal;
+    const lifetime = signal ? AbortSignal.any([signal, active]) : active;
+    lifetime.addEventListener('abort', abort, { once: true });
     const p = (async () => {
-      await this.#run(search);
+      await this.#run(search, sources);
+      lifetime.throwIfAborted();
       if (search.error !== null && search.found.size === 0) throw new SearchError(search.error);
-      this.cache.set(cacheKey, { at: Date.now(), search });
+      if (search.cacheable) this.cache.set(cacheKey, { at: Date.now(), search });
       return search.response();
-    })().finally(() => this.quickPending.delete(cacheKey));
-    this.quickPending.set(cacheKey, p);
+    })().finally(() => {
+      lifetime.removeEventListener('abort', abort);
+      if (this.quickPending.get(cacheKey) === p) this.quickPending.delete(cacheKey);
+    });
+    if (!signal) this.quickPending.set(cacheKey, p);
     return p;
   }
 
@@ -300,31 +360,115 @@ export class SearchService {
     for (const [k, v] of this.cache) if (now - v.at > CACHE_TTL_MS) this.cache.delete(k);
   }
 
+  /** One page from indexes that support category browsing. It shares their normal pacing and release filters. */
+  async catalogue({ categories, category, year, genre, page, cursor, signal }) {
+    const prefs = this.settings?.settings.search ?? {};
+    const eligible = this.activeSources.filter((s) => s.catalogue && (!s.supports || s.supports({ category, year })));
+    const sources = eligible.filter(({ id }) => cursor?.[id] !== null);
+    const next = Object.fromEntries(eligible.filter(({ id }) => cursor?.[id] === null).map(({ id }) => [id, null]));
+    if (!sources.length) return { results: [], hasMore: false, partial: false, cursor: next };
+    signal = signal ? AbortSignal.any([signal, this.scopeController.signal]) : this.scopeController.signal;
+    const limit = 24;
+    const hideAdult = prefs.hideAdult !== false;
+    const found = new Search({ id: 0, query: year, categories, limit: limit * sources.length,
+      hideAdult, audioLanguage: this.audioLanguage, audioConverts: this.audioConverts });
+    const positions = sources.map(({ id }) => {
+      const position = cursor?.[id];
+      if (Array.isArray(position)) return position.slice(-MAX_CATALOGUE_HASHES)
+        .filter((hash) => typeof hash === 'string' && HASH_RE.test(hash));
+      return Number.isSafeInteger(position) && position >= 0 && position <= 10000 ? position : page;
+    });
+    const pages = await Promise.allSettled(sources.map(async (source, i) => source.catalogue({
+      categories, category, year, genre, page: Number.isInteger(positions[i]) ? positions[i] : page,
+      cursor: Array.isArray(positions[i]) ? positions[i] : undefined, limit, hideAdult, userAgent: this.userAgent, signal,
+      fetchImpl: (url, init) => this.#paced({ host: source.catalogueHost ?? source.host, gapMs: source.gapMs },
+        () => this.fetchImpl(url, init), init.signal ?? signal),
+      listingCache: this.catalogueListings, options: this.browseOptionCache.get(source.browseOptions)?.data ?? source.defaultOptions,
+    })));
+    signal.throwIfAborted();
+    const genreMatches = new Set(), yearMatches = new Set();
+    let hasMore = false;
+    let partial = false;
+    let answered = 0;
+    for (const [i, response] of pages.entries()) {
+      const { id, name } = sources[i];
+      next[id] = positions[i];
+      if (response.status !== 'fulfilled') continue;
+      answered++;
+      const { results, hasMore: more, verifiedGenre, verifiedYear, cursor: position } = response.value;
+      const incomplete = Boolean(response.value.partial);
+      hasMore ||= more && (!incomplete || position !== undefined);
+      partial ||= incomplete;
+      // A provider can advance incomplete pages when it accounts for the results
+      // it has already sent. Otherwise, retry at the same offset.
+      if (position !== undefined) next[id] = more || incomplete ? position.slice(-MAX_CATALOGUE_HASHES) : null;
+      else if (!incomplete) next[id] = more ? (Number.isInteger(positions[i]) ? positions[i] : page) + 1 : null;
+      found.absorb(results, name);
+      for (const r of results) {
+        if (verifiedGenre) genreMatches.add(r.infohash);
+        if (verifiedYear) yearMatches.add(r.infohash);
+      }
+    }
+    if (!answered) throw new SearchError(describeError(pages[0]?.reason ?? 'No catalogue index is available.'));
+    const results = found.response().results;
+    for (const r of results) {
+      if (yearMatches.has(r.infoHash)) r.catalogueYear = Number(year);
+      if (genreMatches.has(r.infoHash)) r.catalogueGenre = genre;
+    }
+    return { results, hasMore, partial: partial || answered < sources.length, cursor: next };
+  }
+
+  /** The enabled indexes' published filter choices. Reuse concurrent requests and keep a good list for a day. */
+  async catalogueOptions() {
+    const sources = this.activeSources.filter((s) => s.browseOptions || s.defaultOptions);
+    const signal = this.scopeController.signal;
+    const options = await Promise.all(sources.map((source) => {
+      if (!source.browseOptions) return source.defaultOptions;
+      let entry = this.browseOptionCache.get(source.browseOptions);
+      if (entry && entry.until > Date.now()) return entry.pending ?? entry.data;
+      entry = { data: entry?.data ?? source.defaultOptions, until: Infinity };
+      this.browseOptionCache.set(source.browseOptions, entry);
+      entry.pending = this.#paced(source, () => source.browseOptions({ userAgent: this.userAgent, signal, fetchImpl: this.fetchImpl }), signal)
+        .then((data) => { entry.data = data; entry.until = Date.now() + 86_400_000; })
+        .catch(() => { entry.until = signal.aborted ? 0 : Date.now() + 60_000; })
+        .then(() => { entry.pending = null; return entry.data; });
+      return entry.pending;
+    }));
+    signal.throwIfAborted();
+    const categories = new Map(options.flatMap((o) => o?.categories ?? []));
+    const genres = new Set(options.flatMap((o) => o?.genres ?? []));
+    return { categories: [...categories], genres: [...genres] };
+  }
+
   /** Runs `fn` once a request to `host` may start: starts are spaced, requests may overlap. */
-  #paced(host, fn) {
+  #paced({ host, gapMs = HOST_GAP_MS }, fn, signal) {
     const turn = (this.turns.get(host) ?? Promise.resolve()).then(async () => {
-      const wait = HOST_GAP_MS - (Date.now() - (this.lastRequest.get(host) ?? 0));
-      if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-      this.lastRequest.set(host, Date.now());
+      if (signal?.aborted) return;
+      const wait = gapMs - (Date.now() - (this.lastRequest.get(host) ?? 0));
+      if (wait > 0) await delay(wait, undefined, { signal }).catch(() => {});
+      if (!signal?.aborted) this.lastRequest.set(host, Date.now());
     });
     this.turns.set(host, turn);
-    return turn.then(fn);
+    return turn.then(() => {
+      signal?.throwIfAborted();
+      return fn();
+    });
   }
 
   /**
    * Asks every source at once; each one's results are merged as it answers. Finishes the search
    * when all have answered or failed: with no error if any answered, else with what went wrong.
    */
-  async #run(search) {
-    search.total = this.sources.length;
+  async #run(search, sources) {
+    search.total = sources.length;
     search.notify();
     const errors = [];
     await Promise.all(
-      this.sources.map(async (source) => {
+      sources.map(async (source) => {
         let results = [];
         let error = null;
         try {
-          results = await this.#paced(source.host, () =>
+          results = await this.#paced(source, () =>
             source.search({
               query: search.query,
               categories: search.categories,
@@ -333,7 +477,7 @@ export class SearchService {
               userAgent: this.userAgent,
               signal: search.controller.signal,
               fetchImpl: this.fetchImpl,
-            }),
+            }), search.controller.signal,
           );
         } catch (err) {
           if (search.controller.signal.aborted) return;
@@ -349,7 +493,7 @@ export class SearchService {
     );
     if (search.done) return;
     const answered = search.indexers.some((i) => i.error === null);
-    search.finish(answered || search.found.size > 0 ? null : errors[0] ?? 'No index answered.');
+    search.finish((answered && errors.length === 0) || search.found.size > 0 ? null : errors[0] ?? 'No index answered.');
   }
 }
 

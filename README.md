@@ -51,10 +51,8 @@ and a native player.
   director and cast; for a series, its seasons and episodes, each marked with what the swarm has
   of it and how far it was watched; every copy on the swarm; and more like it. **Resume** (or the
   next episode) and **Play from start** when it was watched before.
-- **Play starts fast.** While you read a title page, its first choice is got ready (metadata,
-  peers, the start and end of the video, the resume point), and the player opens the moment
-  Play is pressed. A copy that sends nothing for 20 seconds gives way to the next copy of the
-  same film or episode.
+- **Play starts a stream.** The player opens as soon as you press Play and buffers the selected
+  file. A copy that sends nothing for 20 seconds gives way to the next copy of the same film or episode.
 - **The TV's own player** (Media3 ExoPlayer), which handles Matroska and HEVC on the TV's
   hardware decoder, with subtitles from the torrent. **Dolby Digital, Dolby Digital Plus, TrueHD
   and DTS sound** plays even on boxes that give apps no decoder for it: FFmpeg's audio decoders
@@ -66,7 +64,7 @@ and a native player.
   leaving, since leaving stops the engine.
 - **Search** public torrent indexes at once, straight from the box, with one Best pick ranked
   for watching.
-- **Updates itself** from this repository's releases (below).
+- **Release notes and updates** from this repository's stable GitHub releases.
 
 ### Install it on a TV
 
@@ -102,14 +100,13 @@ adb install -r torflix-<version>-armeabi-v7a.apk
 Torflix appears with the TV's apps. The APKs are signed by this project, not by Google Play, so
 Play Protect may ask you to confirm an app from an unknown developer.
 
-**Updates.** Each time it starts, Torflix asks this repository for its latest release. If that
-release is newer and has an APK for the TV's processor, a screen shows the download filling a
-bar (size, speed, percent), then hands the APK to Android to install. The download is checked
-against the release's size and SHA-256, and Android only installs it over Torflix if it carries
-the same package name and signing key. The first time, Torflix asks to be allowed to install
-apps (Android 8 and later), and Android usually asks to confirm each update. Back puts the
-update off until the next start. Android 10 and later don't let an app reopen itself after it
-installs, so Torflix says it will close, and on the next start it says it was updated.
+**Updates.** When a newer stable release appears, **What's new** shows the installed version,
+the available version and the maintainer's GitHub release notes. Open **Settings → About →
+Check for updates** to read them again, including for the current release. Choose **Later** to
+keep watching, or **Download update** to get the installer for your device. Torflix checks
+its size and SHA-256. Android also checks the package name and signing key, and may ask for
+permission to install. Desktop opens the verified system installer or shows the downloaded
+AppImage in your file manager.
 
 ## Desktop: Windows, macOS and Linux
 
@@ -203,9 +200,8 @@ connections; allow it for the network the TV is on.
   searches of the public index. Posters, overviews, ratings, genres and cast fill in from
   Wikipedia and Wikidata (films) and TVmaze (series). Rows are cached for 30 minutes and title
   information for a week (half a day for a series still airing).
-- **Title pages.** A card (or a search result's Title button) opens the title's own page. As it
-  opens, its first choice is got ready to play, so Play starts in about a second when the swarm
-  is quick; leaving the page drops it, unplayed data and all (Settings → Playback).
+- **Title pages.** Open a card to see copies and episodes. Play starts a stream. To buffer a
+  preview while browsing, turn on **Buffer a preview when opening a title** in Settings → Playback.
 - **Search** public torrent indexes straight from your device, with no Torflix server in
   between: Knaben (`api.knaben.org`, one API over many trackers' listings) and The Pirate Bay
   (`apibay.org`). Results stream in per index, merged and ranked by relevance and a watch
@@ -224,32 +220,28 @@ connections; allow it for the network the TV is on.
   buffered ahead, percent, ETA); subtitles drawn above the controls while they show; a
   now-playing view for audio. On a TV, the TV's own player shows the peers and speed while a
   video starts or buffers.
-- **One video at a time.** The Playing tab holds the video playing and nothing else: playing
-  another replaces it, so nothing downloads in the background for a list of videos. With "Download
-  the whole video" on (Settings → Bandwidth and seeding), the rest of the one playing downloads
-  too, so skipping ahead is instant.
+- **Streaming and downloads.** Play streams the selected file. Adding something to the playback
+  queue schedules it to play. On a series page, select a season poster to play or download an
+  episode, or choose **Download season**. **Whole series** downloads aired episodes across
+  the regular seasons. Specials can be selected separately. Follow transfers in Downloads
+  and play finished copies from Library → Ready offline.
 - **Share to TVs** (off until turned on): a UPnP/DLNA media server, so VLC on an Apple TV plays
   from Torflix (see [Share to TVs](#share-to-tvs)).
-- **Library** with resume positions; **Files** with previews and torrent details; **Settings**
-  for playback, storage and cache limits, bandwidth and seeding, search, Browse, network and
-  the debug overlay.
+- **Library** keeps the playback queue, local episode history, resume positions, time spent
+  watching and the last playback date. Rewatching adds to the time recorded for that file.
+  **Files** shows previews and torrent details. **Settings** has controls for playback, storage
+  and cache limits, bandwidth and seeding, search, Browse, network and the debug overlay.
 
 ## How it streams
 
-The player reads from a loopback server that serves the file as its pieces arrive. The pieces
-right after the position the player asks for are fetched before anything else, then the rest
-of the file; when you skip, the new position takes over. A Matroska (MKV) or MP4 file's start
-and end are fetched together, since the player reads both before it shows a frame. Each
-torrent's metadata and a map of the pieces already on disk are saved in Torflix's data folder,
-so opening it again needs no peer for its details and does not re-check everything already
-downloaded. A torrent can only start as fast as its swarm sends the first piece: a video already
-on disk or got ready plays at once; a cold one takes as long as its peers do.
+The player reads from a loopback server as pieces arrive. It fetches the container headers
+and buffers around the current read position. Seeking moves that buffer. Streamed pieces use
+the Torflix disk cache and can be reused when seeking, resuming or choosing Download later.
+Settings → Storage shows the cache folder and cleanup controls. Torflix checks cached pieces
+before offering an explicitly saved file for offline playback.
 
-By default only the video being watched downloads, and it uploads to its peers only while it
-plays (BitTorrent peers send to those who send back). When nothing plays a torrent any more, it
-disconnects. A title page getting its first choice ready is on by default and uploads nothing
-until it plays; downloading the whole video, preloading a search's best pick, fetching from
-results, and sharing after watching are each a switch in Settings, off until turned on.
+During playback BitTorrent can upload pieces to peers. Title previews, search previews,
+fetching extra details from result swarms and sharing after watching are opt-in settings.
 
 Seeder counts on the index can be stale, so a copy is judged by what arrives. If a torrent sends
 nothing within 20 seconds of Play (no peer sends its details, or no data before the first
@@ -263,21 +255,26 @@ Torflix has no telemetry. Its traffic is:
 
 - BitTorrent traffic for what you play, for the title page you are on (getting its first choice
   ready), and for what you preload, prefetch or keep sharing with those switches turned on.
-- The torrent indexes (Knaben and The Pirate Bay), for your searches, the Browse rows (a few
-  broad queries, cached), and a
-  title page's copies.
+- The torrent indexes, for your searches, the Browse rows and a title page's copies. Knaben
+  and The Pirate Bay are on by default. The RarBg, KickassTorrents and Knaben's 1337x feed
+  can be enabled in Settings → Search.
 - The Torflix metadata service (`torflix-meta.vercel.app`, the code in `meta/`), for posters
   and information about titles, with a title's kind, name and year as the only things sent. It
   asks Wikipedia, Wikidata and TVmaze, and Vercel's CDN keeps each answer for every user; it
   keeps nothing of its own (Vercel's platform keeps its usual request logs). With it off
   (Settings → Browse), or when it cannot be reached, Torflix asks those sources itself, paced.
   Every request names Torflix and its repository in its User-Agent.
-- Poster images load from `static.tvmaze.com` and `*.wikimedia.org`; those two are the only
-  hosts the window may load from besides itself and the loopback stream server. Information
-  can be turned off in Settings → Browse.
-- On a TV, this repository's latest release on GitHub, once per start, for updates.
+- Posters load from `static.tvmaze.com` and `*.wikimedia.org`. For wide artwork, the app may
+  ask `images.metahub.space` for a backdrop by IMDb ID. Information can be turned off in
+  Settings → Browse.
+- On desktop and Android, this repository's public GitHub release feed for update checks
+  and the selected release asset when you choose to download an update.
 - With Share to TVs on, the players on the local network: it answers their searches (SSDP,
   UDP 1900) and serves its folders and videos to them on port 8327, to their addresses only.
+- With the phone remote on, paired remotes on the local network can see playback and library
+  details and control the app.
+- With Continue watching sync paired, two Torflix devices on the local network exchange
+  encrypted watch progress and episode details while both apps are open.
 
 FFmpeg, when used on the desktop, runs locally and reads only from the loopback stream server.
 
