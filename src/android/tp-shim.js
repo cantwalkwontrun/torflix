@@ -41,6 +41,8 @@
     'prefetchResults',
     'previewFrame',
     'browseRows',
+    'browseCatalogue',
+    'browseFilters',
     'browseVisible',
     'titlePage',
     'titleInfo',
@@ -51,17 +53,29 @@
     'coolDownTitle',
     'lookupRelease',
     'libraryItems',
+    'continueHistory',
+    'watchSyncStatus',
+    'watchSyncInvite',
+    'watchSyncConnect',
+    'watchSyncDisconnect',
     'libraryRemove',
     'libraryClear',
     'loadQueue',
     'saveQueue',
     'queueDownloads',
     'queueReadiness',
+    'downloadOffline',
+    'offlineItems',
+    'removeOffline',
     'getSettings',
     'updateSettings',
     'chooseDownloadDir',
     'cacheUsage',
     'shareStatus',
+    'phoneRemoteStatus',
+    'phoneRemotePair',
+    'phoneRemoteForget',
+    'phoneRemoteAck',
     'clearCache',
     'openDownloadDir',
     'openLink',
@@ -142,6 +156,7 @@
     return () => subscribers.get(name)?.delete(callback);
   };
   api.platform = 'android-tv';
+  if (native?.checkForUpdates) api.checkForUpdates = async () => { native.checkForUpdates(); };
 
   const events = new EventSource('/events');
   events.onmessage = (e) => {

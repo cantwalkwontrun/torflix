@@ -69,7 +69,16 @@ async function invoke(name, args) {
   return copy(r.value);
 }
 
-// The same list as preload.cjs; an unknown name is answered by invokeCommand.
+// Feature detection in the shared renderer must only find commands available on the web.
+const nativeCommands = new Set([
+  'downloadOffline', 'offlineItems', 'removeOffline', 'checkForUpdates', 'installUpdate',
+  'phoneRemoteStatus', 'phoneRemotePair', 'phoneRemoteForget', 'phoneRemoteAck',
+  'watchSyncStatus', 'watchSyncInvite', 'watchSyncConnect', 'watchSyncDisconnect', 'watchSyncClear',
+]);
+
+// These provider endpoints are outside the web metadata proxy. The shared Browse page
+// can filter its loaded shelves when the additional catalogue commands are unavailable.
+const catalogueCommands = new Set(['browseCatalogue', 'browseFilters']);
 const api = new Proxy(
   {
     platform: 'web',
@@ -80,7 +89,11 @@ const api = new Proxy(
     },
   },
   // `then` stays undefined: the object is not a promise.
-  { get: (target, name) => (name in target || typeof name !== 'string' || name === 'then' ? target[name] : (...args) => invoke(name, args)) },
+  { get: (target, name) => {
+    if (name in target || typeof name !== 'string' || name === 'then') return target[name];
+    if (nativeCommands.has(name) || catalogueCommands.has(name)) return undefined;
+    return (...args) => invoke(name, args);
+  } },
 );
 
 Object.defineProperty(window, 'tp', { value: api, writable: false, configurable: false });

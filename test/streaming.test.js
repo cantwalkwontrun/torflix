@@ -11,8 +11,80 @@ import TorrentFile from 'webtorrent/lib/file.js';
 import Torrent from 'webtorrent/lib/torrent.js';
 import { addFocus, removeFocus, MovingFocus, FOCUS_PRIORITY } from '../src/main/pieces.js';
 import { ResumeStore } from '../src/main/resume.js';
+import { Downloads } from '../src/main/downloads.js';
 import { Streams } from '../src/main/streams.js';
 import { StreamServer } from '../src/main/stream-server.js';
+import { createCommands } from '../src/main/commands.js';
+import { Library } from '../src/main/library.js';
+
+test('watch history measures playback across seeks, speeds and sessions for each episode independently', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'torflix-watch-log-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const hash = 'c'.repeat(40);
+  const episode = { series: 'Fixture', seriesKey: 'tv:fixture:', season: 1, episode: 2 };
+  const file = { infoHash: hash, fileIndex: 1, source: 'magnet:?xt=urn:btih:' + hash, title: 'Fixture.S01E02.mkv',
+    torrentName: 'Fixture Season 1', episode };
+  const library = new Library(dir);
+  library.opened(file);
+  library.opened({ ...file, fileIndex: 0, title: 'Fixture.S01E01.mkv', episode: { ...episode, episode: 1 } });
+  const streams = new Streams({ library, server: { status: () => null } });
+  const commands = createCommands({ streams, library }, {});
+  const start = (id) => streams.streams.set(id, { id, infoHash: hash, fileIndex: 1, revision: 0, seeks: 0 });
+  const sample = (id, at, positionSecs, playing, rate = 1, extra = {}) => commands.reportPlayback(id, {
+    sampledAtMs: at * 1000, positionSecs, playing, playbackRate: rate, durationSecs: 1200, ...extra,
+  });
+  start(1);
+  sample(1, 0, 0, false);               // Opening and initial buffering.
+  sample(1, 10, 0, true);
+  sample(1, 15, 5, false);              // Five seconds played, then a pause.
+  sample(1, 75, 5, true, 2);
+  sample(1, 80, 15, false, 2);          // Ten seconds of media at double speed.
+  sample(1, 85, 15, true);              // A buffering interval.
+  sample(1, 88, 900, false, 1, { seek: true });
+  sample(1, 92, 900, true, 0.5);
+  sample(1, 96, 902, false, 0.5);       // Two seconds of media at half speed.
+  sample(1, 96, 902, false, 0.5);
+  sample(1, 91, 41, true);              // Late sample from before the seek.
+  assert.equal(library.resumePosition(hash, 1), 902);
+  assert.equal(library.get(hash, 1).watchTimeSecs, 17);
+  assert.equal(library.get(hash, 0).watchTimeSecs, 0);
+  assert.equal(library.get(hash, 0).lastPlayedAtSecs, null);
+  assert.equal(library.get(hash, 1).completed, false);
+  await library.flush();
+
+  const restored = new Library(dir);
+  streams.library = restored;
+  restored.opened(file);
+  start(2);
+  sample(2, 100, 902, true);
+  sample(2, 102, 1198, false, 1, { seek: true });
+  sample(2, 110, 1198, true);
+  sample(2, 112, 1200, false, 1, { ended: true });
+  assert.equal(restored.get(hash, 1).watchTimeSecs, 21);
+  assert.equal(restored.get(hash, 1).completed, true);
+  assert.ok(restored.get(hash, 1).lastPlayedAtSecs > 0);
+  assert.deepEqual([restored.get(hash, 1).episode.season, restored.get(hash, 1).episode.episode], [1, 2]);
+  const watchedAt = restored.finishedWatchingAt(hash, 1);
+  restored.opened(file);
+  start(3);
+  sample(3, 200, 0, false);
+  await restored.flush();
+  const replay = new Library(dir);
+  assert.equal(replay.finishedWatchingAt(hash, 1), watchedAt, 'loading a replay preserves the completion');
+  assert.equal(replay.resumePosition(hash, 1), null);
+  streams.library = replay;
+  replay.opened(file);
+  start(4);
+  sample(4, 205, 0, true);
+  sample(4, 220, 15, false);
+  assert.equal(replay.get(hash, 1).watchTimeSecs, 36);
+  assert.equal(replay.get(hash, 0).watchTimeSecs, 0);
+  assert.equal(replay.finishedWatchingAt(hash, 1), watchedAt);
+  assert.equal(replay.resumePosition(hash, 1), 15);
+  replay.clear();
+  await replay.flush();
+  assert.deepEqual(new Library(dir).list(), []);
+});
 
 /** A torrent with WebTorrent 3's real selection list and just enough else for the helpers. */
 function fakeTorrent({ pieces = 100, pieceLength = 1024 * 1024, have = [] } = {}) {
@@ -115,7 +187,7 @@ function fakeStreams({ path = 'Film.mkv' } = {}) {
   const entryFor = (hash) => {
     if (!entries.has(hash)) {
       const torrent = fakeTorrent({ pieces: 1000 });
-      const file = { offset: 0, length: 1e9, path, _torrent: torrent, select() {}, deselect() {} };
+      const file = new TorrentFile(torrent, { offset: 0, length: 1e9, path, name: path });
       entries.set(hash, { id: entries.size + 1, infoHash: hash, name: hash, torrent, file, bgSelected: new Set(), lastUsedAt: 0 });
     }
     return entries.get(hash);
@@ -168,6 +240,34 @@ test('cancelling a shared start during torrent lookup preserves local playback',
   resolve('b');
   await assert.rejects(shared, { name: 'AbortError' });
   assert.equal(streams.active().id, streamId);
+});
+
+test('a DLNA takeover closes the local stream with its own reason', async () => {
+  const { streams, resolve } = fakeStreams();
+  const stopped = [];
+  streams.onStopped = (id, reason) => stopped.push([id, reason]);
+  const local = streams.start({ source: 'magnet:?a', infoHash: 'a' });
+  resolve('a');
+  const original = await local;
+  const external = streams.start({ source: 'magnet:?b', infoHash: 'b', positionSecs: 0, externalPlayer: true });
+  resolve('b');
+  await external;
+  assert.deepEqual(stopped, [[original.streamId, 'externalPlayback']]);
+  assert.equal(streams.active().externalPlayer, true);
+});
+
+test('sharing the locally playing file opens a stream with its own lifetime', async () => {
+  const { streams, resolve } = fakeStreams();
+  const target = { source: 'magnet:?a', infoHash: 'a' };
+  const local = streams.start(target);
+  resolve('a');
+  const { streamId } = await local;
+  const shared = streams.start({ ...target, externalPlayer: true });
+  resolve('a');
+  const external = await shared;
+  assert.notEqual(external.streamId, streamId);
+  assert.equal(streams.streams.has(streamId), false);
+  assert.equal(streams.active().externalPlayer, true);
 });
 
 test('Play fetches a Matroska file’s end with its start, an MP4’s only with what is left over', async () => {
@@ -235,4 +335,61 @@ test('a playback read keeps read-ahead and cancels only its own selections', { t
     assert.equal(res.status, 206);
     assert.deepEqual(Buffer.from(await res.arrayBuffer()), bytes.subarray(file.offset + start, file.offset + end + 1));
   }
+});
+
+test('an open-ended reader at its first missing piece holds competing downloads as the player catches up', { timeout: 5000 }, async (t) => {
+  const pieceLength = 16_384;
+  const torrent = Object.assign(new EventEmitter(), fakeTorrent({ pieces: 100, pieceLength, have: Array.from({ length: 40 }, (_, i) => i) }));
+  torrent.store = { get(_index, { length }, callback) { callback(null, Buffer.alloc(length)); } };
+  const file = new TorrentFile(torrent, { offset: 0, length: 100 * pieceLength, path: 'Fixture.mp4', name: 'Fixture.mp4' });
+  const server = new StreamServer();
+  await server.listen();
+  t.after(() => server.close());
+  let starts = 0;
+  const engine = {
+    entries: new Map(), byInfoHash: () => null, bySource: () => null, totals: () => ({ downloadBps: 0, uploadBps: 0 }),
+    add: () => { starts++; return new Promise(() => {}); },
+  };
+  const queue = { items: [{ id: 'q', title: 'Another film', source: 'fixture', infoHash: 'b', fileIndex: 0 }], current: null, order: 'inOrder' };
+  const library = { progress() {}, queue };
+  const settings = { settings: { bandwidth: { maxDownloads: 0 } } };
+  const streams = new Streams({ engine, server, library, settings });
+  streams.streams.set(1, { id: 1, entry: { infoHash: 'a', torrent }, fileIndex: 0, infoHash: 'a', file, revision: 0, firstFrameMs: 5 });
+  server.register({ id: 1, file, title: file.name });
+  const url = server.url(1, file.name);
+  const ready = Promise.withResolvers();
+  const waiting = Promise.withResolvers();
+  torrent.on('newListener', (name) => { if (name === 'verified') waiting.resolve(); });
+  const request = http.get(url, { headers: { Range: 'bytes=0-' }, agent: false }, (res) => {
+    let received = 0;
+    res.on('data', (bytes) => {
+      received += bytes.length;
+      if (received === 40 * pieceLength) ready.resolve();
+    });
+  });
+  request.on('error', ready.reject);
+  t.after(() => request.destroy());
+  await Promise.all([ready.promise, waiting.promise]);
+  assert.equal(torrent.listenerCount('verified'), 1);
+  assert.equal(server.status(1).positionBytes, 40 * pieceLength);
+  streams.report(1, { positionSecs: 5, durationSecs: 100 });
+  assert.equal(streams.stats(1).bufferedSecs, 35); // The player has not consumed all the bytes it read.
+  streams.report(1, { positionSecs: 40, durationSecs: 100 });
+  assert.equal(streams.stats(1).bufferedSecs, 0);
+  const offline = { items: queue.items.map((item) => ({ ...item })), storageWaitReason: () => null };
+  const downloads = new Downloads({ engine, library, streams, settings, offline });
+  downloads.start();
+  t.after(() => downloads.stop());
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  assert.equal(downloads.current().link.pressure, 'starving');
+  assert.equal(downloads.offlineItems()[0].progress.waitReason, 'playback');
+  assert.equal(starts, 0);
+
+  // Seeking back supersedes the old playhead immediately, even before the next position report.
+  const range = await fetch(url, { headers: { Range: 'bytes=0-0', Connection: 'close' } });
+  assert.equal((await range.arrayBuffer()).byteLength, 1);
+  assert.equal(streams.stats(1).positionBytes, 1);
+  const internal = await fetch(server.internalUrl(1), { headers: { Range: 'bytes=77-79', Connection: 'close' } });
+  assert.equal((await internal.arrayBuffer()).byteLength, 3);
+  assert.equal(streams.stats(1).positionBytes, 1);
 });

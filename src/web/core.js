@@ -94,7 +94,7 @@ const noShare = {
  */
 export async function createCore({ send, version = '0', base }) {
   // The service that answers searches leaves adult listings out for everyone (indexes.js).
-  const settings = new SettingsStore(DATA_DIR, `${DATA_DIR}/downloads`, { lockAdultFilter: true });
+  const settings = new SettingsStore(DATA_DIR, `${DATA_DIR}/downloads`, { web: true });
   const library = new Library(DATA_DIR);
   await clearOldPieces();
   const engine = new Engine({ downloadDir: `${DATA_DIR}/downloads`, settings, resume: null, trackers: WEB_TRACKERS, webrtc: true });
