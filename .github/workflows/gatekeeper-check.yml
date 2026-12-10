@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   assess:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 10
     steps:
       - name: Assess the published macOS application
@@ -17,11 +17,11 @@ jobs:
         run: |
           set -euo pipefail
           tag=v0.34.2
-          name=Torflix-0.34.2-mac-arm64.dmg
+          name=Torflix-0.34.2-mac-x64.dmg
           work=$(mktemp -d "$RUNNER_TEMP/torflix-gatekeeper.XXXXXX")
           dmg="$work/$name"
           mount="$work/mount"
-          sha=sha256:635b2f50d9b35a3e65f4384778544e4ee9b16b49b905e2bad9a4989b9d56d522
+          sha=sha256:7ecceb1ec4cf11550b1799bd00bff2aef6a5b98626d90013f6d3731737bd0944
           [[ "$sha" =~ ^sha256:[a-f0-9]{64}$ ]]
           curl --fail --silent --show-error --location \
             "https://github.com/gary23w/torflix/releases/download/$tag/$name" --output "$dmg"
