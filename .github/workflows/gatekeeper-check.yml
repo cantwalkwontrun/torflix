@@ -1,0 +1,38 @@
+name: Torflix 0.34.2 Gatekeeper assessment
+
+on:
+  push:
+    branches: [vscode/torflix-gatekeeper-check-0342]
+
+permissions:
+  contents: read
+
+jobs:
+  assess:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - name: Assess the published macOS application
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo=https://api.github.com/repos/gary23w/torflix
+          tag=v0.34.2
+          name=Torflix-0.34.2-mac-arm64.dmg
+          work=$(mktemp -d "$RUNNER_TEMP/torflix-gatekeeper.XXXXXX")
+          dmg="$work/$name"
+          mount="$work/mount"
+          sha=$(curl --fail --silent --show-error "$repo/releases/tags/$tag" |
+            jq -er --arg name "$name" '.assets[] | select(.name == $name) | .digest')
+          [[ "$sha" =~ ^sha256:[a-f0-9]{64}$ ]]
+          curl --fail --silent --show-error --location \
+            "https://github.com/gary23w/torflix/releases/download/$tag/$name" --output "$dmg"
+          printf '%s  %s\n' "${sha#sha256:}" "$dmg" | shasum -a 256 --check
+          mkdir "$mount"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$dmg"
+          trap 'hdiutil detach "$mount" >/dev/null' EXIT
+          test -d "$mount/Torflix.app"
+          status=0
+          /usr/bin/syspolicy_check distribution "$mount/Torflix.app" >"$work/assessment.txt" 2>&1 || status=$?
+          printf 'Gatekeeper distribution assessment returned %s.\n' "$status"
+          cat "$work/assessment.txt"
