@@ -363,6 +363,7 @@ class PlayerActivity : Activity() {
 
         override fun onTracksChanged(tracks: Tracks) {
             trackControls.onTracksChanged(tracks)
+            report()
             // A video with sound none of the decoders can play would otherwise play silent, unexplained.
             val audio = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
             if (audio.isEmpty() || tracks.isTypeSelected(C.TRACK_TYPE_AUDIO)) return hideNotice()
@@ -395,7 +396,15 @@ class PlayerActivity : Activity() {
             report()
         }
 
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            report()
+        }
+
         override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+            report()
+        }
+
+        override fun onVolumeChanged(volume: Float) {
             report()
         }
 

@@ -7,16 +7,12 @@
 // opening a folder or a link, and the version come in as `platform`.
 
 import { Buffer } from 'node:buffer';
-import { randomUUID } from 'node:crypto';
-import { open, unlink } from 'node:fs/promises';
-import { join } from 'node:path';
-import { checkFolder } from './settings.js';
-import { managedCacheDir } from './cache.js';
-import { fileKind, isImage } from '../shared/files.js';
+import { fileKind, isImage, MAX_TORRENT_LINK_LENGTH } from '../shared/files.js';
+import { episodeDetails } from '../shared/episodes.js';
 import { hasSeasonYear, tvmazeIdOf } from '../shared/meta/tvmaze.js';
 import { EngineError } from './engine.js';
+import { checkFolder } from './settings.js';
 
-const MAX_LINK = 16 * 1024;
 const MAX_TORRENT_FILE = 10 * 1024 * 1024;
 const MAX_IMAGE_PREVIEW = 5 * 1024 * 1024;
 const MAX_TEXT_PREVIEW = 64 * 1024;
@@ -27,31 +23,6 @@ const isHash = (v) => typeof v === 'string' && /^[0-9a-f]{40}$/i.test(v);
 function fail(kind, message) {
   const e = new EngineError(kind, message);
   return e;
-}
-
-async function verifyDownloadFolder(dataDir, directory) {
-  const issue = checkFolder(directory);
-  if (issue) throw fail('storage', issue);
-  const target = await managedCacheDir(dataDir, directory, { inspect: true }).catch((err) => {
-    throw fail('storage', err.message);
-  });
-  const file = join(target, `.torflix-write-${randomUUID()}.tmp`);
-  try {
-    const handle = await open(file, 'wx+');
-    try {
-      const marker = Buffer.from('Torflix');
-      const actual = Buffer.alloc(marker.length);
-      const { bytesWritten } = await handle.write(marker, 0, marker.length, 0);
-      const { bytesRead } = await handle.read(actual, 0, actual.length, 0);
-      if (bytesWritten !== marker.length || bytesRead !== marker.length || !actual.equals(marker)) {
-        throw new Error('The download folder did not return the test data.');
-      }
-    } finally {
-      await handle.close().finally(() => unlink(file));
-    }
-  } catch {
-    throw fail('storage', 'Torflix could not verify this folder. Choose a folder that can be read and written.');
-  }
 }
 
 function shape(err) {
@@ -84,14 +55,14 @@ export async function invokeCommand(commands, name, args) {
  * @param {(url: string) => Promise<void>} platform.openExternal opens an http(s) link
  */
 export function createCommands(ctx, platform) {
-  const { engine, streams, search, preloader, prefetch, library, downloads, settings, cache, downloadDir, browse, titles, metadata } = ctx;
+  const { engine, streams, search, preloader, prefetch, library, downloads, settings, cache, downloadDir, browse, titles, metadata, offline } = ctx;
   const commands = {};
   const handle = (name, fn) => {
     commands[name] = fn;
   };
 
   const requireLink = (link) => {
-    if (typeof link !== 'string' || link.length === 0 || link.length > MAX_LINK) throw fail('invalidLink', 'Enter a magnet link or a link to a .torrent file.');
+    if (typeof link !== 'string' || link.length === 0 || link.length > MAX_TORRENT_LINK_LENGTH) throw fail('invalidLink', 'Enter a magnet link or a link to a .torrent file.');
     return link.trim();
   };
   const requireBytes = (bytes, max, what) => {
@@ -113,7 +84,10 @@ export function createCommands(ctx, platform) {
     const kind = req.kind === 'tv' ? 'tv' : 'movie';
     const tvmazeId = kind === 'tv' ? tvmazeIdOf(req) : null;
     const season = kind === 'tv' && hasSeasonYear({ year, season: req.season }) ? req.season : null;
-    return { key, kind, title, year, ...(tvmazeId ? { tvmazeId } : {}), ...(season ? { season } : {}) };
+    const resumeFile = typeof req.resumeFile === 'string' && /^[a-f0-9]{40}:\d{1,8}$/.test(req.resumeFile) ? req.resumeFile : null;
+    const resumeEpisode = kind === 'tv' ? optionalPick(req.resumeEpisode) : null;
+    return { key, kind, title, year, ...(resumeFile && { resumeFile }), ...(resumeEpisode && { resumeEpisode }),
+      ...(tvmazeId ? { tvmazeId } : {}), ...(season ? { season } : {}) };
   };
   /** An episode to pick in a season pack: `{ season, episode }`, or null. */
   const optionalPick = (pick) => (pick && isInt(pick.season) && isInt(pick.episode) && pick.season < 200 && pick.episode < 5000 ? { season: pick.season, episode: pick.episode } : null);
@@ -129,6 +103,11 @@ export function createCommands(ctx, platform) {
     engine: 'WebTorrent',
     downloadDir,
   }));
+  if (platform.updates) {
+    handle('checkForUpdates', (manual) => platform.updates.check(manual === true));
+    handle('installUpdate', (version) => platform.updates.install(version));
+    handle('cancelUpdate', (version) => platform.updates.cancel(version));
+  }
   handle('rendererReady', () => {
     ctx.onRendererReady?.();
     return true;
@@ -173,7 +152,12 @@ export function createCommands(ctx, platform) {
     const preloading = preloader.status()?.infoHash ?? null;
     if (preloading && infoHash && preloading !== infoHash) preloader.cancel().catch(() => {});
     if (infoHash) preloader.claim(infoHash);
-    const info = await streams.start({ source, bytes, fileIndex, infoHash, pick, positionSecs });
+    const offlineOnly = req.offlineOnly === true;
+    if (offlineOnly && !offline?.items.some((item) => item.infoHash === infoHash && item.fileIndex === fileIndex && !offline.isExpired(item))) {
+      throw fail('notDownloaded', 'This file is no longer in Downloads.');
+    }
+    const episode = episodeDetails(req.episode);
+    const info = await streams.start({ source, bytes, fileIndex, infoHash, pick, episode, positionSecs, offlineOnly });
     if (preloader.status()?.infoHash && preloader.status().infoHash !== info.infoHash) preloader.cancel().catch(() => {});
     preloader.claim(info.infoHash);
     return info;
@@ -186,9 +170,9 @@ export function createCommands(ctx, platform) {
     if (!isInt(id)) throw fail('invalid', 'Bad stream id.');
     return streams.stats(id);
   });
-  handle('reportPlayback', (id, report) => {
+  handle('reportPlayback', async (id, report) => {
     if (!isInt(id) || !report || typeof report !== 'object') return false;
-    streams.report(id, {
+    const saved = await streams.report(id, {
       positionSecs: Number(report.positionSecs),
       durationSecs: Number(report.durationSecs),
       ended: report.ended === true,
@@ -202,7 +186,7 @@ export function createCommands(ctx, platform) {
       firstFrameMs: typeof report.firstFrameMs === 'number' ? report.firstFrameMs : undefined,
       lastSeekMs: typeof report.lastSeekMs === 'number' ? report.lastSeekMs : undefined,
     });
-    return true;
+    return saved !== false;
   });
   handle('streamSubtitles', (id) => {
     if (!isInt(id)) throw fail('invalid', 'Bad stream id.');
@@ -238,7 +222,7 @@ export function createCommands(ctx, platform) {
     if (!Array.isArray(list)) throw fail('invalid', 'Bad request.');
     const clean = list
       .slice(0, 20)
-      .filter((r) => r && typeof r.key === 'string' && r.key.length <= 4096 && typeof r.link === 'string' && r.link.length <= MAX_LINK)
+      .filter((r) => r && typeof r.key === 'string' && r.key.length <= 4096 && typeof r.link === 'string' && r.link.length <= MAX_TORRENT_LINK_LENGTH)
       .map((r) => ({ key: r.key, link: r.link, infoHash: isHash(r.infoHash) ? r.infoHash.toLowerCase() : null }));
     // Off by default: it joins the swarms of the results on screen.
     if (!settings.settings.search.prefetchResults) return prefetch.snapshot(clean.map((r) => r.key));
@@ -262,7 +246,7 @@ export function createCommands(ctx, platform) {
     if (!isInt(season) || !isInt(episode) || season >= 200 || episode >= 5000) throw fail('invalid', 'Bad episode.');
     return titles.episode(requireTitle(req), season, episode);
   });
-  // Getting a title page's copy ready to play: on by default (Settings → Playback).
+  // Optional title preview, enabled in Playback settings.
   handle('warmUpTitle', (req) => {
     if (!req || typeof req !== 'object') return null;
     const owner = requireTitle(req.title).key;
@@ -316,8 +300,42 @@ export function createCommands(ctx, platform) {
   });
   handle('loadQueue', () => library.loadQueue());
   handle('saveQueue', (q) => library.saveQueue(q));
-  handle('queueDownloads', () => downloads.current());
+  handle('queueDownloads', (options) => {
+    const snapshot = downloads.current();
+    return options?.includeItems === false ? { link: snapshot.link } : snapshot;
+  });
   handle('queueReadiness', (ids) => downloads.readiness(Array.isArray(ids) ? ids.filter((i) => typeof i === 'string') : []));
+
+  if (offline) {
+    handle('downloadOffline', async (req) => {
+      if (!req || typeof req !== 'object') throw fail('invalid', 'Bad download request.');
+      const retention = settings.settings.storage.offlineRetention;
+      if (req.seasonRequest) {
+        const { series: raw, season, episodes } = req.seasonRequest;
+        const series = requireTitle(raw);
+        if (series.kind !== 'tv' || !optionalPick({ season, episode: 0 }) ||
+            !Array.isArray(episodes) || !episodes.length || episodes.length > 5000 ||
+            episodes.some((ep) => !optionalPick({ season, episode: ep?.number })) ||
+            new Set(episodes.map((ep) => ep.number)).size !== episodes.length) throw fail('invalid', 'Invalid season download.');
+        const { torrents } = await titles.findCopies(series, { season }).catch(() => titles.page(series));
+        const copies = torrents.filter((t) => t.episode === null && (t.season === season || t.season === null) && t.link)
+          .sort((a, b) => Number(b.season === season) - Number(a.season === season))
+          .slice(0, 3).map((t) => ({ source: t.link, infoHash: t.infoHash ?? null }));
+        return offline.addSeason({ series: series.title, seriesKey: series.key, year: series.year, tvmazeId: series.tvmazeId, season, copies, retention,
+          episodes: episodes.map((ep) => ({ number: ep.number, name: typeof ep.name === 'string' ? ep.name.slice(0, 1024) : '' })),
+          resolveEpisode: (number) => titles.episodeDownloadCopies(series, season, number) });
+      }
+      const source = requireLink(req.source);
+      const infoHash = isHash(req.infoHash) ? req.infoHash.toLowerCase() : null;
+      const fileIndex = isInt(req.fileIndex) ? req.fileIndex : null;
+      const pick = fileIndex === null ? optionalPick(req.pick) : null;
+      const title = typeof req.title === 'string' ? req.title.trim().slice(0, 1024) : '';
+      const episode = episodeDetails(req.episode);
+      return offline.add({ source, infoHash, fileIndex, pick, title, episode, individualEpisode: Boolean(episode && !pick), retention });
+    });
+    handle('offlineItems', () => downloads.offlineItems());
+    handle('removeOffline', (id) => offline.remove(id));
+  }
 
   // ----- settings and storage -----
   handle('getSettings', () => settings.view());
@@ -327,7 +345,7 @@ export function createCommands(ctx, platform) {
   });
   handle('chooseDownloadDir', async () => {
     const folder = await platform.chooseFolder({ title: 'Choose the download folder', create: true });
-    if (folder) await verifyDownloadFolder(ctx.dataDir, folder);
+    if (folder) await ctx.verifyDownloadFolder(folder);
     return folder;
   });
   handle('cacheUsage', () => cache.usage());
@@ -341,6 +359,24 @@ export function createCommands(ctx, platform) {
   });
 
   // ----- file explorer previews -----
+  // The community (social.js): one command, the action by name.
+  handle('social', (action, args) => {
+    if (typeof action !== 'string' || action.length > 32 || (args !== undefined && args !== null && typeof args !== 'object')) throw fail('badRequest', 'That is not a community request.');
+    return ctx.social.call(action, args ?? {});
+  });
+
+  // The bridge (bridge.js): its state for Settings, and, on a TV, the asks the app's WebView
+  // brings from the bridge swarm (android/tv-bridge.js).
+  handle('bridge', async (action, arg) => {
+    const { bridge, quic } = ctx;
+    if (!bridge) throw fail('badRequest', 'This Torflix has no bridge.');
+    if (action === 'status') return { ...bridge.status(), remote: bridge.remote, trackers: bridge.trackers, pipes: bridge.pipes?.ports.size ?? 0, quic: quic?.status() ?? null };
+    if (!bridge.remote) throw fail('badRequest', 'That is not a bridge request.');
+    if (action === 'answer' && arg && typeof arg === 'object') return bridge.answer(arg);
+    if (action === 'fetch' && typeof arg === 'string' && arg.length <= 40) return bridge.fetchAccepted(arg);
+    throw fail('badRequest', 'That is not a bridge request.');
+  });
+
   handle('previewFile', async (id, fileIndex) => {
     const e = entryOf(id);
     if (!isInt(fileIndex)) throw fail('invalid', 'Bad file index.');
