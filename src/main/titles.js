@@ -112,11 +112,12 @@ function mergeTorrents(...lists) {
 
 export class Titles {
   /** @param {object} opts `retryMs`: how long an episode search that failed waits before it is asked again */
-  constructor({ browse, metadata, search, library, retryMs = 1500 }) {
+  constructor({ browse, metadata, search, library, watchSync, retryMs = 1500 }) {
     this.browse = browse;
     this.metadata = metadata;
     this.search = search;
     this.library = library;
+    this.watchSync = watchSync;
     this.retryMs = retryMs;
     /** Copies found by searching, by page key: `{ at, torrents }`. */
     this.copies = new Map();
@@ -161,7 +162,7 @@ export class Titles {
   }
 
   #progress(req, torrents) {
-    const progress = progressFor(this.library.list(), identityOf(req), this.#seriesYears(req), req.resumeFile, req.resumeEpisode);
+    const progress = progressFor(this.watchSync?.history() ?? this.library.list(), identityOf(req), this.#seriesYears(req), req.resumeFile, req.resumeEpisode);
     const language = this.search?.audioLanguage;
     if (!language) return progress;
     const eligible = new Set((torrents ?? this.#torrents(req)).map((copy) => copy.infoHash?.toLowerCase()).filter(Boolean));
