@@ -6,10 +6,13 @@
 // they run the same services in the same order.
 
 import path from 'node:path';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import fsp from 'node:fs/promises';
-import { checkFolder, SettingsStore } from './settings.js';
+import { checkFolder, SettingsStore, STORE_LOCKS } from './settings.js';
 import { Library } from './library.js';
-import { Engine } from './engine.js';
+import { Engine, EXTRA_TRACKERS } from './engine.js';
+import { WEB_TRACKERS } from '../shared/web-trackers.js';
 import { ResumeStore } from './resume.js';
 import { StreamServer } from './stream-server.js';
 import { Streams } from './streams.js';
@@ -21,12 +24,19 @@ import { Browse } from './browse.js';
 import { Titles } from './titles.js';
 import { Downloads } from './downloads.js';
 import { OfflineDownloads } from './offline-downloads.js';
-import { Cache, legacyCacheHashes, managedCacheDir } from './cache.js';
+import { Cache, legacyCacheHashes, managedCacheDir, verifyDownloadFolder } from './cache.js';
+import { Bridge } from './bridge.js';
+import { Pipes } from './pipes.js';
+import { Quic } from './quic.js';
 import { MediaTools } from './media-tools.js';
 import { ShareServer } from './share.js';
+import { Social } from './social.js';
+import { JsonStore } from './store.js';
+import { PhoneRemote } from './phone-remote.js';
 
-async function openDownloadStorage(dataDir, savedDir, { recoverFolder, desktop, chosenFolder, requireRegisteredCache }) {
+async function openDownloadStorage(dataDir, savedDir, { recoverFolder, desktop, chosenFolder }) {
   let downloadDir = savedDir;
+  let replaceMissing = false;
   for (;;) {
     try {
       const problem = downloadDir !== savedDir && checkFolder(downloadDir);
@@ -37,7 +47,7 @@ async function openDownloadStorage(dataDir, savedDir, { recoverFolder, desktop, 
       } else {
         await fsp.mkdir(downloadDir, { recursive: true });
       }
-      const cacheDir = await managedCacheDir(dataDir, downloadDir, { requireRegisteredCache });
+      const cacheDir = await managedCacheDir(dataDir, downloadDir, { replaceMissing });
       // Desktop can offer another folder if this disk is full or read-only. TV can
       // still open Settings and play existing files without a startup write.
       if (desktop && recoverFolder) {
@@ -47,8 +57,10 @@ async function openDownloadStorage(dataDir, savedDir, { recoverFolder, desktop, 
       return { downloadDir, cacheDir };
     } catch (err) {
       if (!recoverFolder) throw err;
-      downloadDir = await recoverFolder(downloadDir, err.message);
-      if (!downloadDir) return null;
+      const selected = await recoverFolder(downloadDir, err.message);
+      if (!selected) return null;
+      downloadDir = typeof selected === 'string' ? selected : selected.folder;
+      replaceMissing = selected.replaceMissing === true;
     }
   }
 }
@@ -60,28 +72,63 @@ async function openDownloadStorage(dataDir, savedDir, { recoverFolder, desktop, 
  * @param {object} opts
  * @param {string} opts.dataDir settings, library, resume data and lookup caches
  * @param {string} opts.defaultDownloadDir used when none is chosen in Settings
+ * @param {(folder: string) => string} [opts.resumeDirFor] resolve the active volume's resume store
  * @param {(name: string, payload: any) => void} opts.send delivers an event to the window
  * @param {string} opts.version Torflix's version, for the User-Agent metadata sources see
  * @param {string} opts.platform 'desktop' or 'android-tv', the same
- * @param {(folder: string, reason: string) => Promise<string|null>} [opts.recoverFolder] retry, choose another folder, or quit before starting services
+ * @param {(folder: string, reason: string) => Promise<string|{folder:string, replaceMissing:boolean}|null>} [opts.recoverFolder] retry, choose a folder, or quit
  * @param {object} [opts.share] for sharing to TVs (share.js): `deviceName`, `iconPath`, `onMulticast`
+ * @param {boolean} [opts.storeEdition] a store's package (Microsoft Store, Google Play): the
+ *   settings in STORE_LOCKS stay fixed, and the bridge waits to be switched on
+ * @param {boolean} [opts.fallbackDownloadVolume] Android is using a fallback volume for this run
  */
-export async function createCore({ dataDir, defaultDownloadDir, send, version = '0', platform = null, share: shareOpts = {}, recoverFolder, fallbackDownloadVolume = false }) {
-  const settings = new SettingsStore(dataDir, defaultDownloadDir, { managedVolume: platform === 'android-tv' });
+export async function createCore({
+  dataDir, defaultDownloadDir, send, version = '0', platform = null, share: shareOpts = {},
+  storeEdition = false, recoverFolder, fallbackDownloadVolume = false,
+  resumeDirFor = () => path.join(dataDir, 'resume'), phoneAssets,
+}) {
+  // On a computer Torflix keeps sharing what was watched (until the ratio in Settings):
+  // Torflix in a browser tab can get a film only from a computer that still has it. It is
+  // switched on once, with a notice where it was off (settings.js). The TV and the Pi, which
+  // have no WebRTC to share with a tab over, keep what they had.
+  const onComputer = platform !== 'android-tv' && platform !== 'raspberry-pi';
+  const onTv = platform === 'android-tv';
+  // Settings are saved only once changed: a library, a queue or Browse rows show Torflix ran here.
+  const usedBefore = ['library.json', 'queue.json', 'browse-cache.json'].some((name) => fs.existsSync(path.join(dataDir, name)));
+  // A store edition fixes some settings (STORE_LOCKS in settings.js). Its bridge, which fetches
+  // what strangers chose, stays an ordinary setting that starts off. Everywhere else that can
+  // be a bridge (a computer, a TV) it is switched on once, with a notice.
+  const settings = new SettingsStore(dataDir, defaultDownloadDir, {
+    shareAfterWatching: onComputer,
+    usedBefore,
+    bridge: (onComputer || onTv) && !storeEdition,
+    smallBridge: onTv,
+    locks: storeEdition ? STORE_LOCKS : {},
+    managedVolume: onTv,
+  });
   const savedDir = settings.activeDownloadDir;
   const storage = await openDownloadStorage(dataDir, savedDir, {
     recoverFolder, desktop: platform === 'desktop', chosenFolder: settings.settings.storage.downloadDir !== null,
-    requireRegisteredCache: platform === 'desktop' || platform === 'android-tv',
   });
   if (!storage) return null;
   const { downloadDir, cacheDir } = storage;
   const changedLocation = path.relative(savedDir, downloadDir) !== '';
+  const resumeDir = resumeDirFor(downloadDir);
+  const fallbackVolume = fallbackDownloadVolume || (onTv && changedLocation);
   // A fallback drive cannot establish ownership of the original volume's flat files.
-  const legacyHashes = fallbackDownloadVolume ? new Set() : await legacyCacheHashes(dataDir, downloadDir, cacheDir, savedDir);
+  const legacyHashes = fallbackVolume ? new Set() : await legacyCacheHashes(dataDir, downloadDir, cacheDir,
+    onTv ? downloadDir : savedDir, resumeDir);
+
   const library = new Library(dataDir);
-  // Saved metadata makes reopening independent of peers. Disk pieces are checked on reopen.
-  const resume = new ResumeStore(path.join(dataDir, 'resume'));
-  const engine = new Engine({ downloadDir: cacheDir, legacyDir: downloadDir, legacyHashes, settings, resume });
+  // Saved metadata and volume-bound piece maps let unchanged downloads reopen directly.
+  const resume = new ResumeStore(resumeDir);
+  if (onTv) await resume.beginAndroidSession();
+  // On a computer the engine also meets peers over WebRTC, through WebSocket trackers: that is
+  // how Torflix in a browser tab (src/web), which can reach no ordinary peer, gets what this
+  // one has. The TV and Raspberry Pi bundles have no WebRTC (tools/android/webrtc-stub.js).
+  const webrtc = onComputer;
+  const engine = new Engine({ downloadDir: cacheDir, legacyDir: downloadDir, legacyHashes, settings, resume,
+    webrtc, trackers: webrtc ? [...EXTRA_TRACKERS, ...WEB_TRACKERS] : EXTRA_TRACKERS });
   const server = new StreamServer();
   const media = new MediaTools({ settings });
   const streams = new Streams({ engine, server, library, settings, media });
@@ -99,9 +146,11 @@ export async function createCore({ dataDir, defaultDownloadDir, send, version = 
   const metadata = new Metadata({ dataDir, settings, version, platform });
   const browse = new Browse({ dataDir, search, metadata, settings });
   const offline = new OfflineDownloads({ dataDir, downloadDir, legacyDownloadDir: savedDir, engine, preloader, settings, library,
-    holdUnscoped: fallbackDownloadVolume });
+    holdUnscoped: fallbackVolume });
   if (changedLocation) {
-    settings.update({ storage: { downloadDir: path.relative(downloadDir, defaultDownloadDir) === '' ? null : downloadDir } });
+    if (platform !== 'android-tv') {
+      settings.update({ storage: { downloadDir: path.relative(downloadDir, defaultDownloadDir) === '' ? null : downloadDir } });
+    }
     settings.activeDownloadDir = downloadDir;
     settings.restartRequired.delete('storage.downloadDir');
   }
@@ -112,14 +161,20 @@ export async function createCore({ dataDir, defaultDownloadDir, send, version = 
   ]);
   engine.keepPreviewStorage = (entry) => offline.items.some((item) => item.infoHash === entry.infoHash) ||
     library.queue.items.some((item) => item.infoHash === entry.infoHash || item.source === entry.source) || library.watched(entry.infoHash);
-  if (!fallbackDownloadVolume) resume.prune(undefined, retainedMetadata).catch(() => {});
+  if (!fallbackVolume) resume.prune(undefined, retainedMetadata).catch(() => {});
   const downloads = new Downloads({ engine, library, streams, settings, offline });
   const titles = new Titles({ browse, metadata, search, library });
   const cache = new Cache({ managedDir: cacheDir, engine, library, settings, offline });
+  const social = new Social({ store: new JsonStore(path.join(dataDir, 'account.json'), () => ({})), serviceOf: () => settings.settings.community.service });
   const share = new ShareServer({ dataDir, settings, library, browse, titles, streams, version, ...shareOpts });
+  const phoneRemote = new PhoneRemote({ dataDir, streams, library, downloads, metadata, send, platform,
+    thumbnail: (hash) => prefetch.snapshot([hash]).thumbnails[hash],
+    assets: phoneAssets ?? fileURLToPath(new URL('../renderer/phone/', import.meta.url)) });
+
   await Promise.all([engine.start(), server.listen()]);
   // Sharing to TVs starts in the background; Settings turns it on and off.
   share.apply();
+  if (settings.settings.network.phoneRemote) phoneRemote.apply(true);
 
   search.setSink((searchId, progress) => send('search-progress', { searchId, progress }));
   library.on('expired-playback-row', (id) => send('expired-playback-row', id));
@@ -139,14 +194,27 @@ export async function createCore({ dataDir, defaultDownloadDir, send, version = 
   settings.on('change', (_now, _before, changed) => {
     send('settings-changed', settings.view());
     if (changed.includes('network.shareOnLan')) share.apply();
+    if (changed.includes('network.phoneRemote')) phoneRemote.apply(_now.network.phoneRemote);
   });
   share.on('status', () => share.status().then((status) => send('share-status', status)));
 
-  const ctx = { engine, server, streams, search, preloader, prefetch, library, downloads, settings, cache, dataDir, downloadDir, browse, titles, metadata, media, share, offline };
+  // The bridge (bridge.js): fetches for members watching in a browser tab, while switched on.
+  // On a TV the engine has no WebRTC, but the app's WebView does: it joins the bridge swarm and
+  // brings asks here (android/tv-bridge.js), and the tab's connection reaches the engine
+  // through a pipe (pipes.js). On a computer, tabs can also come in over QUIC (quic.js).
+  const serviceOf = () => settings.settings.community.service;
+  const pipes = onComputer || onTv ? new Pipes({ portOf: () => engine.client?.torrentPort ?? 0 }) : null;
+  const bridge = new Bridge({ engine, settings, store: new JsonStore(path.join(dataDir, 'bridge.json'), () => ({})), serviceOf, trackers: WEB_TRACKERS, pipes, remote: onTv });
+  const quic = onComputer ? new Quic({ bridge, settings, serviceOf }) : null;
 
+  const ctx = { engine, server, streams, search, preloader, prefetch, library, downloads, settings, cache, dataDir, downloadDir, browse, titles, metadata, media, share, phoneRemote, offline, social, bridge, pipes, quic };
+
+  ctx.verifyDownloadFolder = (folder) => verifyDownloadFolder(dataDir, folder);
   ctx.startBackground = () => {
     downloads.start();
     cache.start();
+    if (onComputer || onTv) bridge.start();
+    quic?.start();
   };
 
   /**
@@ -158,6 +226,8 @@ export async function createCore({ dataDir, defaultDownloadDir, send, version = 
   ctx.shutdown = async ({ closeWindow = () => {}, releaseNative = async () => {}, verbose = false } = {}) => {
     downloads.stop();
     cache.stop();
+    await quic?.stop().catch(() => {});
+    await bridge.stop().catch(() => {});
     search.cancel();
     const t0 = Date.now();
     closeWindow();
@@ -167,14 +237,16 @@ export async function createCore({ dataDir, defaultDownloadDir, send, version = 
         await prefetch.reset();
         await preloader.destroy();
         await share.close();
+        await phoneRemote.apply(false);
         await server.close();
-        await engine.destroy();
+        const resumeSaved = await engine.destroy();
         await releaseNative();
         await settings.flush();
         await library.flush();
         await offline.flush();
         await metadata.flush();
         await browse.flush();
+        if (platform === 'android-tv' && resumeSaved) await resume.endAndroidSession();
       })(),
       new Promise((r) => setTimeout(r, 15_000)),
     ]);

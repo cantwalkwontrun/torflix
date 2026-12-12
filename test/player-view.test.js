@@ -74,7 +74,7 @@ test('a failed offline play leaves the previous video and its stage attached', a
   const state = { playing: original, queue: { items: [] } };
   const errors = [];
   const result = await runInNewContext(play + '; playItem(item, state.queue, { start: { offlineOnly: true } });', {
-    state, item: { title: 'Second', source: 'fixture' }, performance, native: false,
+    state, item: { title: 'Second', source: 'fixture' }, performance, native: false, bridgePrompt: null,
     copyRun: {}, playSeq: 0, setTimeout, clearTimeout, NO_DATA_MS: 20000,
     markBusy() {}, stage: { classList: { remove: () => assert.fail('existing stage was replaced') } },
     nav: { go: () => assert.fail('failed offline open navigated') },
@@ -101,13 +101,13 @@ test('opening follows the replacement copy, while a new Play supersedes both att
       function switchCopy() { return begin(next, { switching: true }); }
       ({ opening: begin(first), playItem: begin });
     `, {
-      state, first: item('a'), next: item('b'), performance, native: false, Q,
+      state, first: item('a'), next: item('b'), performance, native: false, bridgePrompt: null, Q,
       currentView: 'player', copyRun: {}, playSeq: 0, NO_DATA_MS: 20000,
       setTimeout: (fn) => timers.push(fn), clearTimeout() {},
       api: { startStream: ({ source }) => source === 'a' ? new Promise(() => {}) : source === 'b' ? alternate.promise : Promise.resolve(info('c')) },
       player: { load: (item) => loaded.push(item.streamId) },
       stage: { classList: { remove() {} } }, nav: { go() {} }, console: { info() {} },
-      markBusy() {}, showLoadingStage() {}, replace() {}, updateRail() {}, refreshTorrents() {},
+      markBusy() {}, showLoadingStage() {}, showPlayerDiscussion() {}, replace() {}, updateRail() {}, refreshTorrents() {},
       saveQueue: (queue) => { state.queue = queue; },
       onError: assert.fail, showIdleStage: assert.fail,
     });
@@ -143,11 +143,11 @@ test('verified offline playback prepares the native player before opening a diff
       },
     });
     const outcome = runInNewContext(play + '; playItem(item, state.queue, { start: { offlineOnly: true } });', {
-      state, item: { id: 'next', title: 'Fixture', source: 'fixture' }, performance, native: true, player,
+      state, item: { id: 'next', title: 'Fixture', source: 'fixture' }, performance, native: true, bridgePrompt: null, player,
       copyRun: {}, playSeq: 0, setTimeout, clearTimeout, NO_DATA_MS: 20000, Q,
       markBusy() {}, stage: { classList: { remove() {} } }, nav: { go() {} }, replace() {},
       api: { startStream: () => opening.promise },
-      updateRail() {}, refreshTorrents() {}, console: { info() {} },
+      updateRail() {}, refreshTorrents() {}, showPlayerDiscussion() {}, console: { info() {} },
       onError: assert.fail, showIdleStage: assert.fail,
     });
     assert.deepEqual(events, [], 'verification precedes the native player launch');

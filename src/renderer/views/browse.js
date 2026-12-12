@@ -6,16 +6,17 @@
 // as they arrive. A card opens the title's own page (title.js).
 
 import { h, icon, ICONS, replace, clear, prefersReducedMotion } from '../lib/dom.js';
-import { BannerArt } from '../lib/banner-art.js';
 import { ChoiceField } from '../lib/choice-menu.js';
+import { BannerArt } from '../lib/banner-art.js';
 import { posterCard, fillCard, rankCard } from './poster-card.js';
-import { seriesKey, titleKey } from '../../shared/release.js';
+import { parseRelease, seriesKey, titleKey } from '../../shared/release.js';
 import { watchedRelease } from '../../shared/copies.js';
 import { editionMeta, titleSeriesId, tvmazeIdOf } from '../../shared/meta/tvmaze.js';
 import { formatTime } from '../../shared/format.js';
 import { fileKey, resumePosition } from '../../shared/watch.js';
 import { BROWSE_GENRES, FIRST_RELEASE_YEAR, browseYear, genreKey, indexCategoryKind, matchesBrowseFilters } from '../../shared/browse-filters.js';
 import { DEFAULT_INDEX_SCOPE, INDEX_PROVIDERS, indexEnabled, indexScope } from '../../shared/index-providers.js';
+import { APP_URL, appLink } from '../../shared/app-link.js';
 
 /** How long Browse is on screen before its hero's best torrent is preloaded. */
 const HERO_PRELOAD_DELAY_MS = 3000;
@@ -23,7 +24,6 @@ const HERO_PRELOAD_DELAY_MS = 3000;
 const TOP_RANKS = 10;
 /** Titles in the Continue watching row, most recently watched first. */
 const CONTINUE_COUNT = 12;
-
 /**
  * What the library says is worth continuing, one card per title: the film, or the series at
  * its last episode, with how far it got.
@@ -97,14 +97,33 @@ function mergeBrowseTitles(first, other) {
   };
 }
 
+/**
+ * Why Browse shows only some titles in a browser tab (src/web/watchable.js: `refused` and
+ * `resetsAt`), and where the rest plays.
+ */
+export function limitedText({ refused = null, resetsAt = null } = {}) {
+  const at = resetsAt ? new Date(resetsAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : null;
+  const back = at ? ` It starts again at ${at}.` : '';
+  const why =
+    {
+      relayAllowance: `The Torflix relay has used up today's allowance for all members.${back}`,
+      memberAllowance: `You have used up your Torflix relay allowance for today.${back}`,
+      banned: 'The Torflix relay does not serve this account.',
+    }[refused] ?? 'The Torflix relay is not answering right now, and no Torflix bridge is online.';
+  return `${why} Until a relay or a bridge can fetch for you, this browser plays only what other viewers are sharing, so Browse shows just that. Torflix on your computer plays all of it now.`;
+}
+
 export class BrowseView {
-  constructor(root, { api, onPlay, onOpenTitle, onSearch, onError }) {
+  constructor(root, { api, onPlay, onOpenTitle, onSearch, fetchArtwork, onError, onPlayPost = () => {}, onCommunity = () => {} }) {
+    this.onPlayPost = onPlayPost;
+    this.onCommunity = onCommunity;
     this.root = root;
     this.api = api;
     this.onPlay = onPlay;
     this.onOpenTitle = onOpenTitle;
     this.onSearch = onSearch;
     this.onError = onError;
+    this.heroArt = new BannerArt('hero-back', fetchArtwork);
     this.view = null;
     this.enabled = true;
     this.audioLanguage = '';
@@ -128,10 +147,11 @@ export class BrowseView {
 
   render() {
     this.hero = h('section.hero');
-    this.heroArt = new BannerArt('hero-back', () => this.fetchInfo !== false);
     this.rowsEl = h('div.rows');
     this.status = h('p.browse-status', { 'aria-live': 'polite' });
+    this.limitedEl = h('div.browse-limited-wrap');
     this.continueEl = h('div.rows.continue-rows');
+    this.watchingEl = h('div.rows.continue-rows');
     this.continueEl.addEventListener('focusout', (event) => {
       if (this.visible && this.continueDeferred && !this.continueEl.contains(event.relatedTarget)) {
         queueMicrotask(() => this.loadContinue());
@@ -165,18 +185,64 @@ export class BrowseView {
     this.more = h('button.btn', { type: 'button', hidden: true, dataset: { key: 'browse-more' },
       onclick: () => this.loadCatalogue() }, 'Load more');
     this.filtered = h('section.browse-matches', { hidden: true, 'aria-label': 'Filtered titles' }, this.matchCount, this.matches, this.more);
-    replace(this.root, h('div.browse', null, this.hero, this.status, this.filters, this.filtered, this.continueEl, this.rowsEl));
+    replace(this.root, h('div.browse', null, this.hero, this.status, this.limitedEl, this.filters, this.filtered, this.continueEl, this.watchingEl, this.rowsEl));
     this.updateFilters();
   }
 
   /** The page is on screen: load it (once) and let the main process fill in information. */
   show() {
     this.visible = true;
+    this.heroArt.refresh();
     this.api.browseVisible(true).catch(() => {});
     if (!this.view && !this.loading) this.load();
     this.loadIndexOptions();
     this.changeFilters();
     this.loadContinue();
+    this.loadWatching();
+  }
+
+  /**
+   * The "What people are watching" row: what members of the community played today and
+   * yesterday, then the newest posts. Members see it; someone with no account is shown where
+   * to make one, and nothing is asked of the community's service for them.
+   */
+  async loadWatching() {
+    if (!this.api.social || this.watchingEl.contains(document.activeElement)) return;
+    const heading = h('h2', null, 'What people are watching');
+    const status = await this.api.social('status').catch(() => null);
+    if (!status?.available) return clear(this.watchingEl);
+    if (!status.account) {
+      if (this.watchingSignature === 'gate') return;
+      this.watchingSignature = 'gate';
+      return replace(
+        this.watchingEl,
+        h('section.browse-row', { 'aria-label': 'What people are watching' }, heading, h('p.watching-gate', null, 'Members of Torflix Social see here what other members are playing. ', h('button.btn.secondary.small', { type: 'button', onclick: () => this.onCommunity() }, 'Join'))),
+      );
+    }
+    const listed = (await this.api.social('watching').catch(() => null))?.posts ?? null;
+    if (!listed) return;
+    // Only what this device can play (in a browser, what WebRTC peers have).
+    const posts = listed.filter((p) => p.playable !== false);
+    const signature = posts.map((p) => `${p.id}|${p.plays}`).join(',');
+    if (signature === this.watchingSignature) return;
+    this.watchingSignature = signature;
+    if (posts.length === 0) {
+      return replace(this.watchingEl, h('section.browse-row', { 'aria-label': 'What people are watching' }, heading, h('p.watching-gate', null, 'Nothing here can be played on this device right now. ', h('button.btn.secondary.small', { type: 'button', onclick: () => this.onCommunity() }, 'Open Social'))));
+    }
+    const cards = posts.map((post) => {
+      const parsed = parseRelease(post.title);
+      const t = { key: `post:${post.id}`, kind: parsed?.kind ?? 'movie', title: parsed?.title || post.title, year: parsed?.year ?? null, seeders: null, meta: null };
+      const card = posterCard(t, { onOpen: () => this.onPlayPost(post) });
+      const fill = (meta) => {
+        if (meta) t.meta = meta;
+        fillCard(card, t);
+        card.querySelector('.card-sub').textContent = `${post.watched ? `${post.plays} ${post.plays === 1 ? 'play' : 'plays'}` : 'new'} · ${post.authorName}`;
+      };
+      fill(null);
+      this.api.lookupRelease(post.title).then((meta) => meta && fill(meta), () => {});
+      return card;
+    });
+    replace(this.watchingEl, h('section.browse-row', { 'aria-label': 'What people are watching' }, heading, h('div.row-scroller', null, h('ul.poster-row', { role: 'list', dataset: { row: 'watching' } }, cards))));
   }
 
   /** The Continue watching row, from the library: what was stopped partway, newest first. */
@@ -235,7 +301,6 @@ export class BrowseView {
     this.hasIndexes = INDEX_PROVIDERS.some(({ key }) => indexEnabled(settings.search, key));
     this.canCheckGenres = settings.browse.fetchInfo || indexEnabled(settings.search, 'theRarBg') || indexEnabled(settings.search, 'kickassTorrents');
     this.fetchInfo = settings.browse.fetchInfo;
-    this.heroArt.refresh();
     this.indexOptions = null;
     this.optionsRequest++;
     this.clearCatalogue();
@@ -371,8 +436,8 @@ export class BrowseView {
 
   async load({ refresh = false } = {}) {
     if (!this.enabled) return;
-    if (refresh) this.heroArt.retry();
     const request = ++this.loadRequest;
+    if (refresh) this.heroArt.retry();
     this.loading = true;
     if (!this.view || refresh) replace(this.status, h('span.pending', null, h('span.pulse'), 'Reading the swarm for the best-seeded films and series…'));
     try {
@@ -439,7 +504,7 @@ export class BrowseView {
   filterTitles(available = this.filterableTitles()) {
     const { kind, genre, year, sort } = this.fields;
     const active = !this.filters.hidden && Boolean(kind.value || genre.value || year.value || sort.value);
-    this.hero.hidden = this.status.hidden = this.rowsEl.hidden = this.continueEl.hidden = active;
+    this.hero.hidden = this.status.hidden = this.rowsEl.hidden = this.continueEl.hidden = this.watchingEl.hidden = active;
     this.filtered.hidden = this.reset.hidden = !active;
     if (!active) {
       clear(this.matches);
@@ -553,9 +618,29 @@ export class BrowseView {
     }, HERO_PRELOAD_DELAY_MS);
   }
 
+  /** In a browser tab that can play only some titles: why, and the app that plays the rest. */
+  renderLimited(limited) {
+    if (!limited) return clear(this.limitedEl);
+    replace(
+      this.limitedEl,
+      h(
+        'section.browse-limited',
+        { 'aria-label': 'What this browser can play' },
+        h('p', null, limitedText(limited)),
+        h(
+          'div.browse-limited-actions',
+          null,
+          h('a.btn.primary.small', { href: appLink(), title: 'Opens Torflix on this computer' }, 'Open the Torflix app'),
+          h('a.btn.secondary.small', { href: APP_URL, target: '_blank', rel: 'noopener' }, 'Get the app'),
+        ),
+      ),
+    );
+  }
+
   renderAll() {
     const v = this.view;
     clear(this.status);
+    this.renderLimited(v.limited ?? null);
     this.cards.clear();
     if (v.disabled) {
       clear(this.hero);
@@ -564,7 +649,8 @@ export class BrowseView {
     if (v.rows.length === 0) {
       clear(this.hero);
       if (!this.hasIndexes) return replace(this.rowsEl, h('p.empty', null, 'Enable a search index in Settings to browse titles.'));
-      const empty = v.error ? `Nothing to show: ${v.error}` : v.audioLanguage && v.fetchedAt
+      const empty = v.error ? `Nothing to show: ${v.error}` : v.limited
+        ? 'Nothing on Browse can play in this browser right now.' : v.audioLanguage && v.fetchedAt
         ? 'No titles have copies labelled with your preferred audio language. Change it in Settings → Search.'
         : 'Nothing to show yet.';
       // A way to ask again (the remote has no other): the main process also retries by itself.
@@ -594,11 +680,11 @@ export class BrowseView {
   renderHero(t) {
     const series = t.kind === 'tv';
     const openTitle = () => this.onOpenTitle(this.titles.get(t.key) ?? t);
-    this.heroArt.set(t.meta);
     const focusedKey = this.hero.contains(document.activeElement) ? document.activeElement.dataset.key : null;
     const primary = series
       ? h('button.btn.primary', { type: 'button', dataset: { key: 'hero-episodes', autofocus: '' }, onclick: openTitle }, 'Choose episode')
       : t.best && h('button.btn.primary', { type: 'button', dataset: { key: 'hero-play', autofocus: '' }, onclick: () => this.onPlay(t.best, t) }, icon(ICONS.play, { size: 16, cls: 'fill' }), 'Play');
+    this.heroArt.set(t.meta);
     replace(
       this.hero,
       this.heroArt.element,

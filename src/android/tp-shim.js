@@ -67,9 +67,15 @@
     'chooseDownloadDir',
     'cacheUsage',
     'shareStatus',
+    'phoneRemoteStatus',
+    'phoneRemotePair',
+    'phoneRemoteForget',
+    'phoneRemoteAck',
     'clearCache',
     'openDownloadDir',
     'openLink',
+    'social',
+    'bridge',
     'previewFile',
   ];
 

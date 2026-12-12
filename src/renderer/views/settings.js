@@ -9,8 +9,10 @@ import { INDEX_PROVIDERS, indexEnabled } from '../../shared/index-providers.js';
 
 /** What turning the metadata service back on sets (the main process' default). */
 const DEFAULT_META_SERVICE = 'https://torflix-meta.vercel.app';
+const DEFAULT_COMMUNITY_SERVICE = 'https://torflix-social.vercel.app';
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3];
 const fieldId = (field) => 'setting-' + field.replaceAll('.', '-');
+const pairingTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 
 function settingFields(patch, prefix = '') {
   return Object.entries(patch).flatMap(([key, value]) => {
@@ -33,18 +35,23 @@ export function readSettingNumber(input, { min, max, step = 1, optional = false,
 }
 
 export class SettingsView {
-  constructor(root, { api, onChanged, onError, onViewDownloads, onCheckUpdates }) {
+  constructor(root, { api, onChanged, onError, onCheckUpdates, onViewDownloads }) {
     this.root = root;
     this.api = api;
     this.onChanged = onChanged;
     this.onError = onError;
-    this.onViewDownloads = onViewDownloads;
     this.onCheckUpdates = onCheckUpdates;
+    this.onViewDownloads = onViewDownloads;
     this.view = null;
     this.info = null;
     this.usage = null;
     /** Sharing to TVs: its name, addresses and any problem (shareStatus). */
     this.share = null;
+    this.volumeNotice = api.platform === 'android-tv' ? h('p.help', { role: 'status', tabindex: '-1' }) : null;
+    this.volumeCache = new Map();
+    this.volumeCacheRequest = 0;
+    this.clearingVolume = null;
+    if (this.volumeNotice) api.on?.('storage-cache', (event) => this.#storageCacheResult(event));
     this.fieldErrors = new Map();
     this.draftErrors = new Map();
     this.drafts = new Map();
@@ -70,6 +77,12 @@ export class SettingsView {
     this.render();
   }
 
+  setPhoneRemote(status) {
+    if (!status || status.revision < (this.phoneRemote?.revision ?? 0)) return;
+    this.phoneRemote = status;
+    this.render();
+  }
+
   async refresh() {
     const request = ++this.refreshRequest;
     const before = this.view;
@@ -77,14 +90,17 @@ export class SettingsView {
       const [view, info] = await Promise.all([this.api.getSettings(), this.info ?? this.api.appInfo()]);
       if (request !== this.refreshRequest) return;
       this.info = info;
+      this.api.phoneRemoteStatus?.().then((status) => this.setPhoneRemote(status)).catch(this.onError);
       const currentRead = view.revision === undefined ? this.view === before : view.revision >= (this.view?.revision ?? -1);
       if (currentRead) this.view = view;
       this.render();
+      if (this.volumeNotice) this.#requestVolumeCache();
       const dir = this.view?.settings.advanced.ffmpegDir;
       const shareRevision = this.shareRevision;
-      const [usage, tools, share] = await Promise.all([this.api.cacheUsage(), this.api.mediaTools().catch(() => null), this.api.shareStatus().catch(() => null)]);
+      const [usage, tools, share, bridgeStatus] = await Promise.all([this.api.cacheUsage(), this.api.mediaTools().catch(() => null), this.api.shareStatus().catch(() => null), Promise.resolve(this.api.bridge?.('status')).catch(() => null)]);
       if (request !== this.refreshRequest) return;
       this.usage = usage;
+      this.bridgeStatus = bridgeStatus;
       if (dir === this.view?.settings.advanced.ffmpegDir) this.tools = tools;
       if (shareRevision === this.shareRevision) this.share = share;
       this.render();
@@ -127,7 +143,115 @@ export class SettingsView {
     this.render();
   }
 
-  /** Under the switch: how a TV finds this device, or why it cannot. */
+  #requestVolumeCache(drive = null) {
+    const bridge = globalThis.tpNative;
+    if (typeof bridge?.requestStorageCache !== 'function' || this.clearingVolume) return;
+    const request = ++this.volumeCacheRequest;
+    this.clearingVolume = drive?.label ?? null;
+    if (drive) {
+      this.volumeNotice.textContent = `Clearing Torflix cache on ${drive.label}…`;
+      this.render();
+      this.volumeNotice.focus({ preventScroll: true });
+    }
+    try {
+      if (bridge.requestStorageCache(request, drive?.id ?? '', drive?.directory ?? '')) return;
+    } catch {
+      // The current storage snapshot will be refreshed below.
+    }
+    this.#storageCacheResult({ request, result: null });
+  }
+
+  #storageCacheResult({ request, result }) {
+    if (request !== this.volumeCacheRequest) return;
+    if (result) this.volumeCache = new Map(result.volumes.map((entry) => [entry.id, entry]));
+    const label = this.clearingVolume;
+    this.clearingVolume = null;
+    if (label) {
+      this.volumeNotice.textContent = result?.cleared?.removedDownloads > 0
+        ? `Cleared ${formatBytes(result.cleared.removedBytes)} from ${label}.`
+        : `Could not clear the cache on ${label}.`;
+    }
+    this.render();
+    if (label) this.volumeNotice.focus({ preventScroll: true });
+  }
+
+  #androidStorage() {
+    const bridge = globalThis.tpNative;
+    if (!this.volumeNotice || typeof bridge?.storageVolumes !== 'function') return null;
+    let snapshot;
+    try {
+      snapshot = JSON.parse(bridge.storageVolumes());
+    } catch {
+      return h('p.help', null, 'Storage devices could not be read.');
+    }
+    const { active, preferred, drives } = snapshot ?? {};
+    if (!Array.isArray(drives) || !drives.length) return null;
+    const canSelect = typeof bridge.selectStorageVolume === 'function';
+    const choices = drives.map((drive) => {
+      const cache = this.volumeCache.get(drive.id);
+      const usage = drive.id !== active && cache?.directory === drive.directory ? cache?.usage : null;
+      const state = !drive.writable ? 'Unavailable' : drive.id === active ? 'In use' : drive.id === preferred ? 'After restart' : '';
+      const measured = Number.isFinite(drive.total) && drive.total > 0 &&
+        Number.isFinite(drive.used) && drive.used >= 0 && Number.isFinite(drive.free) &&
+        drive.free >= 0 && drive.used + drive.free <= drive.total;
+      const space = measured
+        ? `${formatBytes(drive.used)} used of ${formatBytes(drive.total)} · ${formatBytes(drive.free)} available`
+        : 'Capacity unavailable';
+      return h('div.storage-volume', null,
+        h('div.storage-volume-heading', null, h('strong', null, drive.label), state ? h('span.muted', null, state) : null),
+        h('p.help', null, space),
+        measured ? h('meter', { min: 0, max: drive.total, value: drive.used,
+          'aria-label': `Space used on ${drive.label}`, 'aria-valuetext': space }) : null,
+        drive.directory ? h('details', null,
+          h('summary', { tabindex: '0', 'aria-label': `Download folder on ${drive.label}` }, 'Folder'),
+          h('div.path', null, drive.directory)) : null,
+        usage ? h('p.help', null, `${usage.complete ? '' : 'At least '}${formatBytes(usage.bytes)} in Torflix cache`) : null,
+        usage?.reclaimableDownloads > 0 && drive.writable ? h('button.btn.secondary.small', {
+          type: 'button', disabled: Boolean(this.clearingVolume),
+          'aria-label': `Clear Torflix cache on ${drive.label}`,
+          onclick: () => this.#requestVolumeCache(drive),
+        }, 'Clear cache') : null,
+        drive.writable && canSelect ? h('button.btn.small', {
+          type: 'button',
+          disabled: Boolean(this.clearingVolume),
+          dataset: { key: 'storage-' + drive.id },
+          'aria-label': (drive.id === preferred ? 'Verify ' : 'Use ') + drive.label,
+          onclick: () => {
+            try {
+              if (!bridge.selectStorageVolume(drive.id)) throw new Error('Drive could not be verified.');
+              this.volumeNotice.textContent = drive.id === active
+                ? `${drive.label} verified.`
+                : `${drive.label} selected. Reopen Torflix to use it.`;
+            } catch {
+              this.volumeNotice.textContent = `Could not verify ${drive.label}.`;
+            }
+            this.render();
+            this.#requestVolumeCache();
+            this.volumeNotice.focus({ preventScroll: true });
+          },
+        }, drive.id === preferred ? 'Verify drive' : 'Use drive') : null,
+      );
+    });
+    return h('div.field.block.storage-devices', null,
+      h('div.storage-volume-heading', null, h('span.label', null, 'Storage devices'),
+        h('button.btn.small', {
+          type: 'button',
+          onclick: () => {
+            this.volumeNotice.textContent = 'Storage devices refreshed.';
+            this.render();
+            this.#requestVolumeCache();
+            this.volumeNotice.focus({ preventScroll: true });
+          },
+        }, 'Refresh drives')),
+      preferred !== active && !drives.some((drive) => drive.id === preferred && drive.writable)
+        ? h('p.help', null, 'The selected drive is unavailable. Torflix is using another location in this session.')
+        : null,
+      h('div.storage-volume-grid', null, choices),
+      this.volumeNotice,
+    );
+  }
+
+  /** Under the switch: how a TV finds this device, or why it cannot be. */
   #shareStatus(on) {
     const share = this.share;
     const line = (text) => h('p.settings-help', null, text);
@@ -187,8 +311,10 @@ export class SettingsView {
   }
 
   render() {
-    if (!this.view) return replace(this.root, h('section.page', null, h('h2', null, 'Settings'), h('p.empty', null, 'Loading…')));
+    if (!this.view) return replace(this.root, h('p.empty', null, 'Loading…'));
     const s = this.view.settings;
+    const onComputer = this.api.platform === 'desktop' || this.api.platform === undefined || this.api.platform === null;
+    const onTv = this.api.platform === 'android-tv';
     if (choosingWithin(this.root)) { this.renderPending = true; return; }
     const active = document.activeElement;
     const focused = this.root.contains(active) ? active.id : null;
@@ -215,7 +341,8 @@ export class SettingsView {
     };
     const toggle = (key, label, help, value, onchange) =>
       field(key, label, help, (attrs) => h('label.toggle', null,
-        h('input', { ...attrs, type: 'checkbox', role: 'switch', checked: value, onchange: (e) => onchange(e.target.checked) }),
+        h('input', { ...attrs, type: 'checkbox', role: 'switch', checked: value,
+          disabled: this.view.lockedFields?.includes(key) ?? false, onchange: (e) => onchange(e.target.checked) }),
         h('span.track', { 'aria-hidden': 'true' })),
       );
     const edit = (key, input) => {
@@ -378,6 +505,7 @@ export class SettingsView {
               ),
             ),
           ),
+          this.#androidStorage(),
         ),
         section(
           'Bandwidth and seeding',
@@ -390,16 +518,47 @@ export class SettingsView {
         ),
         section(
           'Search',
-          h('p.settings-help', null, 'Browse and Search use the indexes selected here. Each receives your request and IP address directly from this device.'),
+          h('p.settings-help', null, this.api.platform === 'web'
+            ? 'The metadata service passes search terms to Knaben and The Pirate Bay.'
+            : 'Browse and Search use the indexes selected here. Each receives your request and IP address directly from this device.'),
           select('search.audioLanguage', 'Preferred audio language',
-            'Keep media releases tagged with this language and hide unlabelled ones. The player prefers a matching audio track when available.',
+            'Hide videos explicitly tagged with other audio languages only. Search keeps videos whose release names give no audio language.',
             s.search.audioLanguage ?? '', [['', 'Any language'], ...AUDIO_LANGUAGE_CHOICES], (v) => this.update({ search: { audioLanguage: v } })),
-          ...INDEX_PROVIDERS.map(({ key, name, location }) => toggle('search.' + key, 'Search ' + name, 'Include results from ' + location + '.',
+          ...(this.api.platform === 'web' ? [] : INDEX_PROVIDERS).map(({ key, name, location }) => toggle('search.' + key, 'Search ' + name, 'Include results from ' + location + '.',
             indexEnabled(s.search, key), (v) => this.update({ search: { [key]: v } }))),
-          toggle('search.hideAdult', 'Hide adult categories', null, s.search.hideAdult, (v) => this.update({ search: { hideAdult: v } })),
+          toggle('search.hideAdult', 'Hide adult categories', this.view.lockedFields?.includes('search.hideAdult') ? 'Adult categories stay hidden in this edition.' : null, s.search.hideAdult, (v) => this.update({ search: { hideAdult: v } })),
           toggle('search.preloadTopResult', 'Preload the best pick', 'Fetch the start of the best search result, and of the title opened on Browse, so Play starts at once. Uses your connection for videos you may not watch; never uploaded, deleted if unused.', s.search.preloadTopResult, (v) => this.update({ search: { preloadTopResult: v } })),
           toggle('search.prefetchResults', 'Fetch details and pictures from results', 'Joins the swarms of the results on screen for their file lists and a picture from inside each torrent. Posters from TVmaze and Wikipedia show either way.', s.search.prefetchResults, (v) => this.update({ search: { prefetchResults: v } })),
           number('search.resultsPerSearch', 'Results per search', null, s.search.resultsPerSearch, { min: 10, max: 500, onchange: (v) => this.update({ search: { resultsPerSearch: v } }) }),
+        ),
+        this.api.phoneRemotePair && section('Phone remote',
+          toggle('network.phoneRemote', 'Allow a paired phone to control Torflix',
+            'Open the remote in a phone browser on the same trusted Wi-Fi. The connection uses local HTTP.',
+            s.network.phoneRemote, (v) => this.update({ network: { phoneRemote: v } })),
+          s.network.phoneRemote && this.phoneRemote?.error ? h('p.notice', null, this.phoneRemote.error) : null,
+          s.network.phoneRemote && this.phoneRemote?.running ? [
+            h('p.settings-help', null, this.phoneRemote.urls.length ? 'Open this address on your phone' : 'Connect this player to Wi-Fi to pair a phone.'),
+            this.phoneRemote.urls.map((url) => h('p.settings-help', null, h('code', null, url))),
+            h('div.path-row', null,
+              h('button.btn.secondary.small', { type: 'button', id: 'phone-pair', onclick: () => this.api.phoneRemotePair().then((s) => this.setPhoneRemote(s)).catch(this.onError) }, 'Get pairing code'),
+              this.phoneRemote.pairing ? h('strong', { role: 'status' }, this.phoneRemote.pairing.code + ' · valid for five minutes') : null),
+          ] : null,
+          this.phoneRemote?.remotes?.length ? [
+            h('p.settings-help', null, 'A key expires after 30 days without an authenticated request. Forgetting a remote also disconnects any app using that key.'),
+            h('div', { role: 'list', 'aria-label': 'Paired remotes' }, this.phoneRemote.remotes.map(({ id, pairedAt, lastUsedAt }) => {
+              const label = `Remote ${id.slice(0, 6).toUpperCase()}`;
+              const paired = pairedAt === null ? 'Pairing date unavailable' : `Paired ${pairingTime.format(pairedAt)}`;
+              const lastUsed = lastUsedAt === null ? 'No recorded use' : `Last used ${pairingTime.format(lastUsedAt)}`;
+              return h('div.field', { role: 'listitem' },
+                h('div.settings-field-copy', null, h('strong.label', null, label), h('span.help', null, `${paired} · ${lastUsed}`)),
+                h('div.control', null, h('button.btn.secondary.small', {
+                  type: 'button', id: 'phone-forget-' + id, 'aria-label': 'Forget ' + label,
+                  onclick: () => this.api.phoneRemoteForget(id).then((s) => this.setPhoneRemote(s)).catch(this.onError),
+                }, 'Forget')),
+              );
+            })),
+            h('button.btn.secondary.small', { type: 'button', id: 'phone-forget', onclick: () => this.api.phoneRemoteForget().then((s) => this.setPhoneRemote(s)).catch(this.onError) }, 'Forget all remotes'),
+          ] : null,
         ),
         section(
           'Share to TVs',
@@ -455,10 +614,49 @@ export class SettingsView {
               },
             }), { controlClass: 'settings-field-input' }),
         ),
+        onComputer || onTv
+          ? section(
+              'Bridge',
+              toggle('bridge.enabled', 'Fetch for people watching in a browser', `Torflix in a browser tab cannot reach ordinary peers. On: when a member of Torflix Social asks, this ${onTv ? 'TV' : 'computer'} fetches the torrent they chose from the ordinary swarm and passes it to their tab, then keeps sharing it. Your connection downloads and uploads what they chose, within the allowances below; blocked torrents are refused. Off: it shares only what you watched yourself.`, s.bridge.enabled, (v) => this.update({ bridge: { enabled: v } })),
+              number('bridge.dailyGb', 'Fetch at most', 'For everyone together, each day.', s.bridge.dailyGb, { min: 1, max: 1000, unit: 'GB a day', onchange: (v) => this.update({ bridge: { dailyGb: v } }) }),
+              number('bridge.memberGb', 'For one member', 'Each day.', s.bridge.memberGb, { min: 1, max: 1000, unit: 'GB a day', onchange: (v) => this.update({ bridge: { memberGb: v } }) }),
+              number('bridge.diskGb', 'Keep at most', 'Of what was fetched for others; the one unused longest is deleted first.', s.bridge.diskGb, { min: 1, max: 10000, unit: 'GB', onchange: (v) => this.update({ bridge: { diskGb: v } }) }),
+              onComputer ? toggle('bridge.quic', 'Also listen over QUIC', `Tabs that are told of this computer connect to it directly, on the UDP port below, with no tracker in between. It is told of only while your router lets that port through. ${quicLine(this.bridgeStatus?.quic)}`, s.bridge.quic, (v) => this.update({ bridge: { quic: v } })) : null,
+              onComputer ? number('bridge.quicPort', 'QUIC port', 'UDP.', s.bridge.quicPort, { min: 1024, max: 65535, unit: '', onchange: (v) => this.update({ bridge: { quicPort: v } }) }) : null,
+            )
+          : null,
+        // An edition without Social (STORE_LOCKS) has no switch to show.
+        this.view.lockedFields?.includes('community.service')
+          ? null
+          : section(
+              'Social',
+              toggle(
+                'community.service',
+                'Torflix Social',
+                'Members post torrents, review films and series, and like, comment on and repost each other’s posts. An account is a Solana wallet address. The service (torflix-social.vercel.app, open source) sees a member’s address and what they do there; it is asked nothing until you make an account. Off: the Social page, its row on Browse and the reviews on title pages are gone.',
+                Boolean(s.community.service),
+                (v) => this.update({ community: { service: v ? DEFAULT_COMMUNITY_SERVICE : '' } }),
+              ),
+            ),
         section(
           'Advanced',
-          this.api.platform === 'android-tv' ? null : h(
-            'div.field.block',
+          this.api.platform === 'web'
+            ? h(
+                'div.field.block',
+                null,
+                h('span.label', null, 'Dolby and DTS audio'),
+                h(
+                  'span.help',
+                  null,
+                  'Many releases carry Dolby Digital, Dolby Digital Plus, TrueHD or DTS audio, which browsers cannot decode. ',
+                  this.tools?.ffmpeg
+                    ? `This site converts that audio in your browser as the video plays, with FFmpeg's decoders (version ${this.tools.version}). `
+                    : 'This site was built without its audio converter, so those videos are silent. ',
+                  h('a', { href: '../licenses.html', target: '_blank', rel: 'noopener' }, 'Licences'),
+                ),
+              )
+            : onTv ? null : h(
+            'div.field.block.desktop-only',
             null,
             h('span.label', null, 'FFmpeg (for Dolby and DTS audio)'),
             h(
@@ -497,8 +695,9 @@ export class SettingsView {
         ),
         section(
           'About',
-          this.onCheckUpdates ? field('updates.check', 'Software updates', 'Read release notes and install an official GitHub release.',
-            (attrs) => h('button.btn.secondary', { ...attrs, type: 'button', onclick: this.onCheckUpdates }, 'Check for updates')) : null,
+          this.onCheckUpdates ? h('div.field', null,
+            h('span.label', null, 'Software updates'),
+            h('button.btn.secondary.small', { type: 'button', onclick: this.onCheckUpdates }, 'Check for updates')) : null,
           h(
             'div.about',
             null,
@@ -526,7 +725,19 @@ export class SettingsView {
       ),
     );
     this.applySearch();
-    const nextFocus = focused && document.getElementById(focused);
+    let nextFocus = focused && document.getElementById(focused);
+    if (!nextFocus && (focused === 'phone-forget' || focused?.startsWith('phone-forget-'))) {
+      nextFocus = this.root.querySelector('[id^="phone-forget-"]') ?? this.root.querySelector('#phone-pair, #setting-network-phoneRemote');
+    }
     if (nextFocus && this.root.contains(nextFocus) && !nextFocus.disabled) nextFocus.focus({ preventScroll: true });
   }
+}
+
+/** What the bridge's QUIC listener is doing, in a sentence for Settings. */
+function quicLine(quic) {
+  if (!quic) return '';
+  if (quic.listening) return quic.announced ? `Listening on UDP ${quic.port}; tabs are told of it.` : `Listening on UDP ${quic.port}; your router did not let the port through, so tabs are not told of it.`;
+  if (quic.why === 'unavailable') return 'Not available in this build of Torflix.';
+  if (quic.why === 'port') return 'The port is in use: choose another.';
+  return '';
 }

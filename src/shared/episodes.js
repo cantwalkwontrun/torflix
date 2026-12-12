@@ -73,6 +73,19 @@ export function sameSeries(a, b) {
     (firstYear === null || secondYear === null || firstYear === secondYear);
 }
 
+/** The episode identity accepted from a playback or download request. */
+export function episodeDetails(value) {
+  if (typeof value?.series !== 'string' || !value.series.trim() ||
+    typeof value.seriesKey !== 'string' || !value.seriesKey ||
+    !Number.isInteger(value.season) || value.season < 0 || value.season >= 200 ||
+    !Number.isInteger(value.episode) || value.episode < 0 || value.episode >= 5000) return null;
+  const tvmazeId = tvmazeIdOf({ seriesKey: value.seriesKey, tvmazeId: value.tvmazeId });
+  return { series: value.series.trim().slice(0, 300), seriesKey: value.seriesKey.slice(0, 300),
+    season: value.season, episode: value.episode,
+    ...(Number.isInteger(value.year) && value.year >= 1870 && value.year <= 2100 ? { year: value.year } : {}),
+    ...(tvmazeId ? { tvmazeId } : {}) };
+}
+
 export function airedEpisodes(episodes, date = new Date()) {
   const today = [date.getFullYear(), date.getMonth() + 1, date.getDate()].map((part) => String(part).padStart(2, '0')).join('-');
   return episodes.filter((ep) => !ep.airdate || ep.airdate <= today);

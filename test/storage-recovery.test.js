@@ -10,7 +10,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import parseTorrent from 'parse-torrent';
 import { createCore } from '../src/main/core.js';
-import { managedCacheDir } from '../src/main/cache.js';
+import { managedCacheDir, verifyDownloadFolder } from '../src/main/cache.js';
 import { createCommands } from '../src/main/commands.js';
 import { Engine } from '../src/main/engine.js';
 import { emptyQueue, Library } from '../src/main/library.js';
@@ -32,7 +32,10 @@ test('the download folder picker verifies a write and leaves the folder clean', 
     await fsp.rmdir(root);
   });
   let choice = writable;
-  const commands = createCommands({ dataDir: path.join(root, 'profile') }, { chooseFolder: async () => choice });
+  const dataDir = path.join(root, 'profile');
+  const commands = createCommands({ verifyDownloadFolder: (folder) => verifyDownloadFolder(dataDir, folder) }, {
+    chooseFolder: async () => choice,
+  });
   assert.equal(await commands.chooseDownloadDir(), writable);
   assert.deepEqual(await readdir(writable), []);
   choice = unavailable;
@@ -307,7 +310,9 @@ test('a different drive mounted at the saved path cannot inherit the original dr
   assert.deepEqual(await readdir(mount), []);
   assert.equal(await readFile(offlineFile, 'utf8'), catalogue);
 
-  const commands = createCommands({ dataDir }, { chooseFolder: async () => mount });
+  const commands = createCommands({ verifyDownloadFolder: (folder) => verifyDownloadFolder(dataDir, folder) }, {
+    chooseFolder: async () => mount,
+  });
   await assert.rejects(commands.chooseDownloadDir(), {
     kind: 'storage', message: /registered Torflix cache is missing/,
   });

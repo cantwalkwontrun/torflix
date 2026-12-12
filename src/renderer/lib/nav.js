@@ -5,7 +5,7 @@
 
 import { Emitter } from './state.js';
 
-export const VIEWS = ['browse', 'title', 'search', 'open', 'library', 'downloads', 'files', 'player', 'settings'];
+export const VIEWS = ['browse', 'title', 'search', 'community', 'open', 'library', 'downloads', 'files', 'player', 'settings'];
 const MAX_ENTRIES = 100;
 
 export class Nav extends Emitter {

@@ -274,6 +274,9 @@ export class Streams {
     if (typeof paused === 'boolean') s.paused = paused;
     if (typeof hasAudioTracks === 'boolean') s.hasAudioTracks = hasAudioTracks;
     if (Number.isFinite(volume) && volume >= 0 && volume <= 1) s.playerVolume = volume;
+    // Before the player has resolved a resume position, only its controls are known.
+    if (!Number.isFinite(positionSecs) && !Number.isFinite(durationSecs) && !ended && !seek &&
+        !Number.isFinite(firstFrameMs) && !Number.isFinite(lastSeekMs)) return;
     if (Number.isFinite(durationSecs) && durationSecs > 0) s.durationSecs = durationSecs;
     if (Number.isFinite(positionSecs) && positionSecs >= 0) {
       s.positionSecs = positionSecs;
@@ -291,7 +294,7 @@ export class Streams {
     const seekedDuringPlayback = seek && s.hasWatched === true;
     if (watchedSecs > 0) s.hasWatched = true;
     s.revision += 1;
-    this.library.progress(s.infoHash, s.fileIndex, { positionSecs: s.positionSecs, durationSecs: s.durationSecs, ended: finishedNow, seek, revision: s.revision, watchedSecs, seekedDuringPlayback });
+    return this.library.progress(s.infoHash, s.fileIndex, { positionSecs: s.positionSecs, durationSecs: s.durationSecs, ended: finishedNow, seek, revision: s.revision, watchedSecs, seekedDuringPlayback });
   }
 
   /**

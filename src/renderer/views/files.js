@@ -257,7 +257,8 @@ export class FilesView {
 
   select(index) {
     this.selected = index;
-    this.renderMain();
+    this.main.querySelector('.file-row.selected')?.classList.remove('selected');
+    this.main.querySelector(`[data-file-index="${CSS.escape(String(index))}"]`)?.classList.add('selected');
     this.renderPreview();
     // Compact layouts put the preview above the list.
     if (this.preview.offsetTop < this.main.offsetTop) this.preview.focus();

@@ -8,23 +8,22 @@ import android.os.Environment
 import android.os.StatFs
 import android.os.storage.StorageManager
 import android.os.storage.StorageVolume
+import android.system.Os
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
-import java.security.MessageDigest
 import java.util.UUID
 
 internal object DownloadVolumes {
     private const val PRIMARY = "primary"
     private const val PRIVATE = "private"
     private const val PREFERRED = "preferred"
-    private val cacheId = Regex("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-
-    data class Target(val id: String, val directory: File, val preferredUnavailable: Boolean = false)
+    data class Target(val id: String, val directory: File, val fallback: Boolean = false)
 
     private data class Drive(
         val id: String, val label: String, val base: File, val writable: Boolean, val legacyId: String? = null,
+        val appScoped: Boolean = true,
     ) {
         val target get() = Target(id, File(base, "Torflix"))
         fun matches(id: String?) = this.id == id || (id != null && legacyId == id)
@@ -33,21 +32,6 @@ internal object DownloadVolumes {
     private fun preferences(app: Context) = app.getSharedPreferences("download-volume", Context.MODE_PRIVATE)
 
     private fun writableDirectory(file: File) = file.isDirectory && file.canWrite()
-
-    /** Match the backend's cache-roots record for this canonical path. */
-    private fun cacheDestination(app: Context, directory: File): File? = runCatching {
-        val root = directory.canonicalFile
-        val key = MessageDigest.getInstance("SHA-256").digest(root.path.toByteArray()).joinToString("") { "%02x".format(it) }
-        val record = File(app.filesDir, "data/cache-roots/$key")
-        if (!record.exists()) return@runCatching root
-        val id = record.readText()
-        if (!cacheId.matches(id)) return@runCatching null
-        val cache = File(root, "Torflix-cache-$id")
-        cache.takeIf { writableDirectory(it) && it.canonicalFile == it }
-    }.getOrNull()
-
-    private fun writableDestination(app: Context, drive: Drive) =
-        drive.writable && cacheDestination(app, drive.target.directory) != null
 
     private fun canUse(base: File, allowCreationIn: File? = null): Boolean {
         val target = File(base, "Torflix")
@@ -64,6 +48,8 @@ internal object DownloadVolumes {
         val base = File(app.filesDir, "downloads")
         return Drive(PRIVATE, app.getString(R.string.storage_app), base, canUse(base, app.filesDir))
     }
+
+    fun privateFallback(app: Context): Target? = privateDrive(app).takeIf { it.writable }?.target
 
     private fun fallbackId(directory: File) = UUID.nameUUIDFromBytes(directory.absolutePath.toByteArray()).toString()
 
@@ -102,7 +88,7 @@ internal object DownloadVolumes {
                 if (volume.isPrimary || !displayed(volume)) continue
                 val root = volume.directory ?: continue
                 val id = id(volume, root)
-                if (result.none { it.id == id }) result += Drive(id, volume.getDescription(app), root, false)
+                if (result.none { it.id == id }) result += Drive(id, volume.getDescription(app), root, false, appScoped = false)
             }
         }
         return result
@@ -111,25 +97,28 @@ internal object DownloadVolumes {
     @Synchronized
     fun forLaunch(app: Context, current: Target?): Target {
         val available = drives(app, current?.takeIf { it.id == PRIMARY }?.directory)
-        val wanted = current?.id ?: preferences(app).getString(PREFERRED, PRIMARY)
+        val preferred = preferences(app).getString(PREFERRED, PRIMARY)
+        val wanted = current?.id ?: preferred
         val selected = available.firstOrNull { it.matches(wanted) }
         val candidates = (listOfNotNull(selected) + available.filter { it.id == PRIMARY || it.id == PRIVATE })
             .distinctBy { it.base }
         for (drive in candidates) {
+            if (current?.id == drive.id && current.directory != drive.target.directory) continue
             val target = prepare(app, drive) ?: continue
-            val fallback = current?.preferredUnavailable == true || !drive.matches(wanted) ||
-                (current != null && target.directory != current.directory)
-            return target.copy(preferredUnavailable = fallback)
+            return target.copy(fallback = !drive.matches(preferred))
         }
         throw IOException("No writable Torflix download folder was available.")
     }
 
     private fun prepare(app: Context, drive: Drive): Target? {
-        if (!writableDestination(app, drive)) return null
+        if (!drive.writable) return null
         val target = drive.target
         val directory = target.directory
         if (!directory.isDirectory) directory.mkdirs()
-        return target.takeIf { writableDirectory(directory) && canUse(drive.base) }
+        return target.takeIf {
+            writableDirectory(directory) && canUse(drive.base) &&
+                ManagedCacheLocation.destination(File(app.filesDir, "data"), directory) != null
+        }
     }
 
     /** Check the destination itself before changing the saved volume. */
@@ -139,7 +128,7 @@ internal object DownloadVolumes {
             ?: return false
         if (active?.id == drive.id && active.directory != drive.target.directory) return false
         val target = prepare(app, drive) ?: return false
-        val destination = cacheDestination(app, target.directory) ?: return false
+        val destination = ManagedCacheLocation.destination(File(app.filesDir, "data"), target.directory) ?: return false
         val probe = File.createTempFile(".torflix-write-", ".tmp", destination)
         try {
             probe.outputStream().use { it.write(0x54) }
@@ -155,13 +144,32 @@ internal object DownloadVolumes {
         false
     }.getOrDefault(false)
 
+    /** App-specific folders only. A volume exposed just for capacity has no cache target. */
+    @Synchronized
+    fun cacheTargets(app: Context, active: Target): JSONArray {
+        val rows = JSONArray()
+        val activePath = active.directory.canonicalFile
+        for (drive in drives(app, active.takeIf { it.id == PRIMARY }?.directory)) {
+            if (!drive.appScoped || drive.id == active.id) continue
+            val directory = drive.target.directory
+            val canonical = runCatching { directory.canonicalFile }.getOrNull() ?: continue
+            val expected = runCatching { File(drive.base.canonicalFile, "Torflix") }.getOrNull()
+            if (canonical != expected || canonical == activePath || !directory.isDirectory) continue
+            val identity = runCatching { Os.stat(canonical.path) }.getOrNull() ?: continue
+            rows.put(JSONObject().put("id", drive.id).put("directory", directory.path)
+                .put("canonical", canonical.path).put("writable", drive.writable)
+                .put("device", identity.st_dev.toString()).put("inode", identity.st_ino.toString()))
+        }
+        return rows
+    }
+
     @Synchronized
     fun snapshot(app: Context, activeId: String?, activeDirectory: File?): String {
         val saved = preferences(app).getString(PREFERRED, PRIMARY) ?: PRIMARY
         val discovered = drives(app, activeDirectory?.takeIf { activeId == PRIMARY })
-            .map { it.copy(writable = writableDestination(app, it)) }
         val available = discovered.filter { drive ->
             drive.id != PRIVATE || drive.id == activeId || drive.matches(saved) ||
+                drive.target.directory.isDirectory ||
                 discovered.none { it.id == PRIMARY && it.writable }
         }
         val preferred = available.firstOrNull { it.matches(saved) }?.id ?: saved
@@ -176,9 +184,10 @@ internal object DownloadVolumes {
                 drive.id == PRIVATE -> app.filesDir
                 else -> null
             }
-            val writable = drive.writable && (activePath == null || activePath == drive.target.directory)
+            val writable = drive.writable && (activePath == null || activePath == drive.target.directory) &&
+                ManagedCacheLocation.destination(File(app.filesDir, "data"), drive.target.directory) != null
             val row = JSONObject().put("id", drive.id).put("label", label).put("writable", writable)
-            if (writable || activePath != null) {
+            if (writable || activePath != null || (drive.appScoped && drive.target.directory.isDirectory)) {
                 row.put("directory", (activePath ?: drive.target.directory).path)
             }
             val stats = directory?.let { runCatching { StatFs(it.path) }.getOrNull() }
