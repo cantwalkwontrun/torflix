@@ -8,6 +8,8 @@
 
 import { EventEmitter } from 'node:events';
 import { kindOfCategoryIds, parseQuality, rank, reason, watchScore } from '../shared/quality.js';
+import { matchesAudioLanguage, releaseAudioLanguages } from '../shared/languages.js';
+import { indexEnabled, indexScope } from '../shared/index-providers.js';
 import { userAgent as torflixUserAgent } from '../shared/meta/util.js';
 import { magnetHash, SOURCES } from './indexers.js';
 
@@ -74,6 +76,7 @@ function candidate(raw, indexerName) {
   const seeders = suspicious ? null : numOrNull(raw.seeders);
   return {
     title,
+    audioLanguages: releaseAudioLanguages(title),
     sizeBytes: numOrNull(raw.size),
     seeders,
     peers: numOrNull(raw.peers),
@@ -95,13 +98,15 @@ function candidate(raw, indexerName) {
 }
 
 class Search extends EventEmitter {
-  constructor({ id, query, categories, hideAdult, limit, audioConverts = false, browser = false }) {
+  constructor({ id, query, categories, hideAdult, limit, providerScope, audioConverts = false, browser = false }) {
     super();
     this.id = id;
     this.query = query;
     this.categories = categories;
     this.hideAdult = hideAdult;
     this.limit = limit;
+    this.audioLanguage = '';
+    this.providerScope = providerScope;
     this.audioConverts = audioConverts;
     this.browser = browser;
     this.controller = new AbortController();
@@ -133,6 +138,7 @@ class Search extends EventEmitter {
         continue;
       }
       for (const name of c.indexers) if (!prev.indexers.includes(name)) prev.indexers.push(name);
+      for (const language of c.audioLanguages) if (!prev.audioLanguages.includes(language)) prev.audioLanguages.push(language);
       if ((c.seeders ?? -1) > (prev.seeders ?? -1)) {
         prev.seeders = c.seeders;
         prev.peers = c.peers;
@@ -148,11 +154,17 @@ class Search extends EventEmitter {
   }
 
   /** The response as the UI sees it: ranked, with reasons and a best pick. */
-  response() {
-    const results = [...this.found.values()].map((c) => {
+  response(audioLanguage = '', providerScope = this.providerScope) {
+    let excludedAudioLanguage = 0;
+    const results = [...this.found.values()].flatMap((c) => {
       const quality = parseQuality(c.title, c.category, c.sizeBytes, kindOfCategoryIds(c.categoryIds), { audioConverts: this.audioConverts, browser: this.browser });
+      if (!matchesAudioLanguage({ ...c, quality }, audioLanguage)) {
+        excludedAudioLanguage++;
+        return [];
+      }
       const r = {
         title: c.title,
+        audioLanguages: [...c.audioLanguages],
         sizeBytes: c.sizeBytes,
         seeders: c.seeders,
         peers: c.peers,
@@ -173,16 +185,17 @@ class Search extends EventEmitter {
         bestPick: false,
         watchScore: watchScore(c.seeders, c.peers, quality),
       };
-      return r;
+      return [r];
     });
     const ranked = rank(results, this.query).slice(0, this.limit);
     for (const r of ranked) delete r.watchScore;
-    return { results: ranked, indexers: [...this.indexers], excludedAdult: this.excludedAdult };
+    return { results: ranked, indexers: [...this.indexers], excludedAdult: this.excludedAdult,
+      audioLanguage, indexScope: providerScope, excludedAudioLanguage };
   }
 
-  progress() {
+  progress(audioLanguage = this.audioLanguage, providerScope = this.providerScope) {
     return {
-      response: this.response(),
+      response: this.response(audioLanguage, providerScope),
       completed: this.completed,
       total: Math.max(this.total, this.completed),
       done: this.done,
@@ -235,11 +248,21 @@ export class SearchService {
     this.userAgent = torflixUserAgent(version, platform);
     // The web app's metadata proxy serves its two existing indexes.
     this.browser = platform === 'web';
-    this.sources = this.browser ? sources.filter(({ option }) => !option) : sources;
+    this.sources = this.browser
+      ? sources.filter(({ option }) => !option || option === 'knaben' || option === 'thePirateBay')
+      : sources;
     this.fetchImpl = fetchImpl;
     this.current = null;
     /** @type {Map<string, {at:number, search:Search}>} */
     this.cache = new Map();
+    this.scopeController = new AbortController();
+    settings?.on?.('change', (current, previous) => {
+      if (indexScope(current?.search) === indexScope(previous?.search)) return;
+      this.cancel();
+      this.scopeController.abort();
+      this.scopeController = new AbortController();
+      this.quickPending.clear();
+    });
     /** When a request to each host last started, and the turn the next one waits for. */
     this.lastRequest = new Map();
     this.turns = new Map();
@@ -251,6 +274,18 @@ export class SearchService {
   /** Where progress goes: `(searchId, progress) => void`. */
   setSink(fn) {
     this.sink = fn;
+  }
+
+  get audioLanguage() {
+    return this.settings?.settings.search?.audioLanguage ?? '';
+  }
+
+  get providerScope() {
+    return indexScope(this.settings?.settings.search);
+  }
+
+  get activeSources() {
+    return this.sources.filter((s) => indexEnabled(this.settings?.settings.search, s.option));
   }
 
   cancel() {
@@ -268,19 +303,24 @@ export class SearchService {
     const cats = [...new Set(categories.filter((c) => Number.isInteger(c) && c > 0 && c < 200_000))].sort();
     this.cancel();
     const s = this.settings?.settings.search ?? { hideAdult: true, resultsPerSearch: 100 };
-    const sources = this.sources.filter((source) => !source.option || s[source.option] === true);
+    const sources = this.activeSources;
+    if (!sources.length) throw new SearchError('Enable a search index in Settings.');
     const limit = s.resultsPerSearch;
     const cacheKey = JSON.stringify([text.toLowerCase(), cats, limit, s.hideAdult, Boolean(this.audioConverts), sources.map((source) => source.id)]);
     this.#evict();
     const hit = this.cache.get(cacheKey);
     const id = nextSearchId++;
+    const audioLanguage = s.audioLanguage ?? '';
     if (hit) {
       const search = hit.search;
-      queueMicrotask(() => this.sink?.(id, { ...search.progress(), cached: true }));
+      // Cache the merged listings, then apply the preference of this new search.
+      const scope = this.providerScope;
+      queueMicrotask(() => this.sink?.(id, { ...search.progress(audioLanguage, scope), cached: true }));
       return id;
     }
-    const search = new Search({ id, query: text, categories: cats, hideAdult: s.hideAdult, limit, audioConverts: this.audioConverts, browser: this.browser });
+    const search = new Search({ id, query: text, categories: cats, hideAdult: s.hideAdult, limit, providerScope: this.providerScope, audioConverts: this.audioConverts, browser: this.browser });
     search.on('progress', (p) => this.sink?.(id, p));
+    search.audioLanguage = audioLanguage;
     search.on('done', () => {
       if (search.cacheable) this.cache.set(cacheKey, { at: Date.now(), search });
     });
@@ -296,34 +336,38 @@ export class SearchService {
    * sources, never shown as progress, cached like any search. The user's running search is left
    * alone. Rejects (with a SearchError) only when no source answered.
    */
-  quick(query, { categories = [], signal } = {}) {
+  quick(query, { categories = [], signal, audioLanguage = '' } = {}) {
     if (signal?.aborted) return Promise.reject(signal.reason);
     const text = String(query ?? '').replace(/\s+/g, ' ').trim().slice(0, MAX_QUERY_LENGTH);
     if (!text) return Promise.reject(new Error('Empty search.'));
     const cats = [...new Set(categories.filter((c) => Number.isInteger(c) && c > 0 && c < 200_000))].sort();
     const s = this.settings?.settings.search ?? { hideAdult: true, resultsPerSearch: 100 };
-    const sources = this.sources.filter((source) => !source.option || s[source.option] === true);
+    const sources = this.activeSources;
+    if (!sources.length) return Promise.reject(new SearchError('Enable a search index in Settings.'));
     const limit = Math.max(100, s.resultsPerSearch);
     const cacheKey = JSON.stringify([text.toLowerCase(), cats, limit, s.hideAdult, Boolean(this.audioConverts), sources.map((source) => source.id)]);
     this.#evict();
     const hit = this.cache.get(cacheKey);
-    if (hit) return Promise.resolve(hit.search.response());
+    if (hit) return Promise.resolve(hit.search.response(audioLanguage));
     // A cancellable Browse request must not cancel an independent title-page lookup.
-    if (!signal && this.quickPending.has(cacheKey)) return this.quickPending.get(cacheKey);
-    const search = new Search({ id: 0, query: text, categories: cats, hideAdult: s.hideAdult, limit, audioConverts: this.audioConverts, browser: this.browser });
+    if (!signal && this.quickPending.has(cacheKey)) return this.quickPending.get(cacheKey).then((search) => search.response(audioLanguage));
+    const search = new Search({ id: 0, query: text, categories: cats, hideAdult: s.hideAdult, limit, providerScope: this.providerScope, audioConverts: this.audioConverts, browser: this.browser });
     const abort = () => search.cancel();
-    signal?.addEventListener('abort', abort, { once: true });
+    const active = this.scopeController.signal;
+    const lifetime = signal ? AbortSignal.any([signal, active]) : active;
+    lifetime.addEventListener('abort', abort, { once: true });
     const p = (async () => {
       await this.#run(search, sources);
+      lifetime.throwIfAborted();
       if (search.error !== null && search.found.size === 0) throw new SearchError(search.error);
       if (search.cacheable) this.cache.set(cacheKey, { at: Date.now(), search });
-      return search.response();
+      return search;
     })().finally(() => {
-      signal?.removeEventListener('abort', abort);
-      if (!signal) this.quickPending.delete(cacheKey);
+      lifetime.removeEventListener('abort', abort);
+      if (this.quickPending.get(cacheKey) === p) this.quickPending.delete(cacheKey);
     });
     if (!signal) this.quickPending.set(cacheKey, p);
-    return p;
+    return p.then((search) => search.response(audioLanguage));
   }
 
   #evict() {
@@ -334,14 +378,14 @@ export class SearchService {
   /** Runs `fn` once a request to `host` may start: starts are spaced, requests may overlap. */
   #paced({ host, gapMs = HOST_GAP_MS }, fn, signal) {
     const turn = (this.turns.get(host) ?? Promise.resolve()).then(async () => {
-      if (signal.aborted) return;
+      if (signal?.aborted) return;
       const wait = gapMs - (Date.now() - (this.lastRequest.get(host) ?? 0));
       if (wait > 0) await delay(wait, signal);
       if (!signal.aborted) this.lastRequest.set(host, Date.now());
     });
     this.turns.set(host, turn);
     return turn.then(() => {
-      signal.throwIfAborted();
+      signal?.throwIfAborted();
       return fn();
     });
   }

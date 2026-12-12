@@ -9,9 +9,9 @@ import { h, icon, ICONS, replace, clear } from '../lib/dom.js';
 import { posterCard, fillCard, rankCard } from './poster-card.js';
 import { parseRelease, seriesKey, titleKey } from '../../shared/release.js';
 import { watchedRelease } from '../../shared/copies.js';
-import { editionMeta, titleSeriesId, tvmazeIdOf } from '../../shared/meta/tvmaze.js';
+import { editionMeta, tvmazeIdOf } from '../../shared/meta/tvmaze.js';
 import { formatTime } from '../../shared/format.js';
-import { resumePosition } from '../../shared/watch.js';
+import { fileKey, resumePosition } from '../../shared/watch.js';
 import { APP_URL, appLink } from '../../shared/app-link.js';
 
 /** How long Browse is on screen before its hero's best torrent is preloaded. */
@@ -27,7 +27,7 @@ const CONTINUE_COUNT = 12;
 export function continueWatching(items) {
   const out = [];
   const seen = new Set();
-  const watched = items.map((item) => ({ item, release: watchedRelease(item) }))
+  const watched = items.map((item) => ({ item, release: item.watchRelease ?? watchedRelease(item) }))
     .filter(({ release }) => release && titleKey(release.title));
   const idsByEdition = new Map();
   for (const { release } of watched) {
@@ -56,9 +56,13 @@ export function continueWatching(items) {
       ...(tvmazeId ? { tvmazeId } : {}),
       seeders: null,
       meta: null,
-      release: it.torrentName ?? it.title,
+      release: it.torrentName ?? (it.infoHash ? it.title : [p.title, p.year, kind === 'tv' && season !== null && episode !== null ? `S${season}E${episode}` : null].filter(Boolean).join(' ')),
+      ...(kind === 'tv' && Number.isInteger(season) && Number.isInteger(episode) && { resumeEpisode: { season, episode } }),
+      ...(it.infoHash && Number.isInteger(it.fileIndex) ? { resumeFile: fileKey(it) } : {}),
       progress: it.durationSecs ? Math.min(1, it.positionSecs / it.durationSecs) : null,
-      note: [kind === 'tv' && season !== null && episode !== null ? `S${season} E${episode}` : null, left !== null ? `${formatTime(left)} left` : `at ${formatTime(it.positionSecs)}`].filter(Boolean).join(' · '),
+      note: kind === 'tv' && season !== null && episode !== null
+        ? `S${season} E${episode} · Resume from ${formatTime(it.positionSecs)}`
+        : left !== null ? `${formatTime(left)} left` : `at ${formatTime(it.positionSecs)}`,
     });
     if (out.length >= CONTINUE_COUNT) break;
   }
@@ -172,7 +176,7 @@ export class BrowseView {
     if (list.length === 0) return clear(this.continueEl);
     const cards = list.map((t) => {
       const known = this.titles.get(t.key)?.meta ?? null;
-      const card = posterCard(t, { onOpen: () => this.onOpenTitle(this.titles.get(t.key) ?? t) });
+      const card = posterCard(t, { onOpen: () => this.onOpenTitle({ ...this.titles.get(t.key), ...t, meta: t.meta ?? known }) });
       const fill = (meta) => {
         if (meta) t.meta = meta;
         fillCard(card, t);
