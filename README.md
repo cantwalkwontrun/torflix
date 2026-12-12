@@ -1,5 +1,17 @@
 # Torflix
 
+<p align="center">
+  <img src="https://img.shields.io/badge/status-experimental%20prototype-orange?style=for-the-badge" alt="Status: experimental prototype">
+</p>
+
+> [!CAUTION]
+> **Torflix is an experimental prototype. It is not a finished product or a streaming service.**
+> It is a new way for people to stream media, built to explore new ways to potentially monetize
+> creators, actors and influencers in the near future. It is in no way intended to be anything
+> other than that. It is experimental and should be treated as such: it can change, break or
+> stop at any time. Read the [disclaimer](#disclaimer-read-this-first) before you install or
+> use it.
+
 **Torflix is a cross-platform torrent streaming app, growing toward support for all platforms.**
 Browse what the swarm is watching, choose a film or episode, and press Play. A streaming-service
 front for torrents: rows of the most seeded films and series on the public index, with posters
@@ -7,21 +19,62 @@ and information, a page for every title with its seasons, episodes and Resume, a
 suited to your device. The whole torrent engine runs locally on the device you watch on: no
 separate server, no account, no keys.
 
-Torflix hosts, indexes and distributes no media. It is a BitTorrent client with a TV-style
-front end: Browse and Search ask public torrent indexes (Knaben and The Pirate Bay) what is
-listed and how many people share it, posters and descriptions come from Wikipedia, Wikidata
-and TVmaze, and what plays is the torrent you choose. You are responsible for what you
-download and watch; stream only what you have the right to.
+## Disclaimer: read this first
+
+This applies to every edition of Torflix (desktop, Android TV and Google TV, Raspberry Pi, and
+Torflix in a browser), wherever you got it, and to the online services it uses.
+
+- **A prototype and nothing more.** Torflix is a prototype of a new way for people to stream
+  media. It exists to explore new ways to potentially monetize creators, actors and
+  influencers in the near future, and it is in no way intended to be anything other than that.
+  It is not a commercial streaming service, and it is not meant for watching films or series
+  you have no right to.
+- **Experimental, and to be treated as such.** Features, settings, defaults and the online
+  services behind them (such as the metadata service and Torflix Social) can change, break,
+  lose what they keep, or be removed at any time, without notice. Nothing is guaranteed to keep
+  working and no support is promised. Do not rely on it for anything that matters.
+- **No monetization exists yet.** Nothing in Torflix is sold today, and no creator, actor or
+  influencer is paid through it. Monetization is what this prototype explores for the future,
+  not something it does.
+- **No one shown in it is involved.** Titles, names, faces, posters, descriptions and cast lists
+  come from public sources (Wikipedia, Wikidata and TVmaze) and from public torrent indexes.
+  Seeing a person or a title in Torflix does not mean they take part in it, are paid by it, or
+  endorse it. Torflix is not affiliated with or endorsed by any studio, distributor, streaming
+  service, torrent index or data source, and their names and marks belong to their owners.
+- **Torflix hosts no media.** It hosts, indexes and distributes no media. It is a BitTorrent
+  client with a TV-style front end: Browse and Search ask public torrent indexes (Knaben and
+  The Pirate Bay) what is listed and how many people share it, posters and descriptions come
+  from Wikipedia, Wikidata and TVmaze, and what plays is the torrent you choose. Torflix does
+  not control, check or vouch for what those indexes list: a torrent can be mislabeled, fake,
+  unsuitable for some viewers, or harmful.
+- **You are responsible for what you download and watch.** Stream only what you have the right
+  to. What is allowed differs from country to country; check the law where you live. Nothing
+  here is legal advice.
+- **Streaming a torrent means sharing it.** While a video plays, Torflix uploads it to other
+  peers, and everyone in the swarm can see your IP address: Torflix has no VPN, proxy or
+  anonymity mode. On a computer it keeps sharing a video after you watched it, until it has
+  uploaded twice what it downloaded (Settings → Bandwidth and seeding). On a computer, and on
+  an Android TV unless Torflix came from an app store, it also becomes a bridge once, with a
+  notice: it downloads and shares torrents other people chose (Settings → Bridge turns it off).
+  [How it streams](#how-it-streams) explains both.
+- **No warranty; use at your own risk.** Torflix is provided "as is", without warranty of any
+  kind, under the [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE) license, and as those
+  licenses say, its authors are not liable for anything that comes of using it. The desktop
+  installers are not code-signed or notarized.
+
+[Can artists get paid for torrents?](https://garrettstimpson.ca/posts/2026/12/10/can-artists-get-paid-for-torrents/)
 
 <p align="center">
   <a href="https://github.com/gary23w/torflix/releases/latest"><img src="https://img.shields.io/github/v/release/gary23w/torflix?label=Download%20Torflix&color=e50914&style=for-the-badge" alt="Download Torflix"></a>
   <br>
-  <sub>Windows, macOS, Linux, Android TV and Google TV. <a href="#platforms">Choose your platform</a>.</sub>
+  <sub>Windows, macOS, Linux, Android TV, Google TV and Raspberry Pi. <a href="#platforms">Choose your platform</a>.</sub>
+  <br>
+  <sub><b>Experimental prototype:</b> read the <a href="#disclaimer-read-this-first">disclaimer</a> before you download.</sub>
 </p>
 
 ## Platforms
 
-Torflix currently supports Windows, macOS, Linux, Android TV and Google TV. The goal is to bring
+Torflix currently supports Windows, macOS, Linux, Android TV, Google TV and the Raspberry Pi. The goal is to bring
 Torflix to all platforms, with the same browsing, search and streaming experience adapted to
 each device's controls and player. Support for additional platforms is still ahead.
 
@@ -31,6 +84,7 @@ each device's controls and player. Support for additional platforms is still ahe
 | macOS | Desktop app for Apple silicon and Intel; macOS 13 or newer | [Install on a computer](#install-it-on-a-computer) |
 | Linux | Desktop app for x64 and arm64 | [Install on a computer](#install-it-on-a-computer) |
 | Android TV / Google TV | TV app for Android 7.0 or newer, including Android TV boxes | [Install on a TV](#install-it-on-a-tv) |
+| Raspberry Pi | TV app for a Pi 2 or newer without a desktop (such as RetroPie), 32-bit | [Raspberry Pi](#raspberry-pi) |
 | Apple TV | No app of its own: VLC plays from Torflix on a computer or TV box on the same network | [Share to TVs](#share-to-tvs) |
 
 Both the desktop and TV apps share the same torrent engine, Browse, title pages, search and
@@ -100,14 +154,11 @@ adb install -r torflix-<version>-armeabi-v7a.apk
 Torflix appears with the TV's apps. The APKs are signed by this project, not by Google Play, so
 Play Protect may ask you to confirm an app from an unknown developer.
 
-**Updates.** Each time it starts, Torflix asks this repository for its latest release. If that
-release is newer and has an APK for the TV's processor, a screen shows the download filling a
-bar (size, speed, percent), then hands the APK to Android to install. The download is checked
-against the release's size and SHA-256, and Android only installs it over Torflix if it carries
-the same package name and signing key. The first time, Torflix asks to be allowed to install
-apps (Android 8 and later), and Android usually asks to confirm each update. Back puts the
-update off until the next start. Android 10 and later don't let an app reopen itself after it
-installs, so Torflix says it will close, and on the next start it says it was updated.
+**Updates.** Torflix checks this repository’s latest stable release at startup. Settings → About
+can also check manually and show the release notes. Android offers an APK only when it matches
+the application and the device’s processor, and checks its digest before handing it to Android.
+The desktop app offers a compatible verified installer when the release supplies one.
+Packages are also available from the release page.
 
 ## Desktop: Windows, macOS and Linux
 
@@ -169,6 +220,29 @@ the video, in sync; the picture is untouched. Without FFmpeg the player says why
 sound. FFmpeg is never downloaded by Torflix: it is found on `PATH`, where winget links it, or in
 a folder chosen in Settings → Advanced (`winget install Gyan.FFmpeg` on Windows,
 `brew install ffmpeg` on macOS, your package manager on Linux).
+
+## Raspberry Pi
+
+A Raspberry Pi that runs without a desktop, such as a RetroPie, gets a TV app of its own: Browse,
+title pages, seasons and episodes, search, Continue watching and Settings on the TV, with a
+keyboard or a controller, and playback through the Pi's hardware video decoder (omxplayer). It
+brings its own 32-bit Node.js, built on the musl C library, so it runs even on Raspbian Jessie,
+whose C library is too old for any current Node.js. Tested on a Raspberry Pi 3 Model B with
+RetroPie 4.1.
+
+Download `Torflix-<version>-raspberry-pi.tar.gz` from the
+[latest release](https://github.com/gary23w/torflix/releases/latest) onto the Pi, then:
+
+```bash
+tar -xzf Torflix-*-raspberry-pi.tar.gz && Torflix-*-raspberry-pi/install.sh
+```
+
+Torflix then appears under RetroPie's Ports. [pi/README.md](pi/README.md) has its controls and
+what a Pi 3 can play. To build it (on Linux x64 or arm64):
+
+```bash
+bash tools/pi/build-runtime.sh && node tools/pi/build.mjs
+```
 
 ## Share to TVs
 
@@ -241,8 +315,52 @@ the Torflix disk cache and can be reused when seeking, resuming or choosing Down
 Settings → Storage shows the cache folder and cleanup controls. Torflix checks cached pieces
 before offering an explicitly saved file for offline playback.
 
-During playback BitTorrent can upload pieces to peers. Title previews, search previews,
-fetching extra details from result swarms and sharing after watching are opt-in settings.
+The player downloads around the current playback position and can upload pieces while it plays.
+Choose Download to save a file for offline playback. Title previews, search preloading and
+fetching details from result swarms are off until turned on in Settings.
+
+On a computer, Torflix keeps sharing a video after it was watched, while Torflix runs, until it
+has uploaded twice what it downloaded ("Keep sharing after watching" and "Stop at ratio" in
+Settings → Bandwidth and seeding). That is what Torflix in a browser tab plays from: a tab
+reaches peers over WebRTC only, and a computer running Torflix is such a peer. An installation
+from before version 0.33.1 that had it off is switched on once when it updates, and says so at
+that start; turned off after that, it stays off. On a TV or a Raspberry Pi it is off unless
+turned on: with it off, a torrent disconnects when nothing plays it any more.
+
+A computer running Torflix is also a bridge ("Fetch for people watching in a browser" in
+Settings → Bridge). A tab that finds nobody with a torrent asks the bridges it meets on the
+WebSocket trackers; a bridge that accepts joins the torrent's ordinary swarm, downloads the
+video and is, to the tab, a WebRTC peer that has it. No server carries the video. A bridge
+serves members of Torflix Social only and checks that itself: the ask carries a pass the service
+signed (good for a day, none for a banned member) and is signed with the key the pass names
+(`src/shared/social/pass.js`). It refuses torrents on the blocklist the service signs, and keeps
+to its owner's allowances: 20 GB a day for everyone, 4 GB a day for one member, three torrents
+at once, 20 GB of disk for what it fetched (the one unused longest is deleted first). What it
+fetched it keeps sharing, so the next tab finds it. The bridge is switched on once, on a
+computer, with a notice saying so; its owner's connection downloads and uploads what other
+people chose, and the switch turns that off.
+
+A bridge can be reached two more ways, and in both the connection the tab asks on then becomes
+its connection to the torrent: the bridge copies it to and from its own engine's listening port
+(`src/main/pipes.js`), so the engine sees one more TCP peer.
+
+- Over QUIC ("Also listen over QUIC", a computer only). The bridge listens for WebTransport on
+  a UDP port (46881 unless changed) with a certificate it makes for itself and renews every few
+  days (`src/main/cert.js`, `src/main/quic.js`). It asks the router to let that port through
+  (UPnP or NAT-PMP), and only while the router does, tells Torflix Social its port and the
+  certificate's hash. The service lists it under the address the request came from and gives
+  members a few such bridges; a tab connects to them directly by that hash, with no tracker and
+  no WebRTC signalling in between, and asks those first. The listener is a native module
+  (`@fails-components/webtransport`); a build without it has no QUIC and is otherwise the same.
+- On Android TV. The TV's engine has no WebRTC, but the app's WebView does: the page waits in
+  the bridge swarm, brings each ask to the engine, and copies the tab's connection to it
+  (`src/android/tv-bridge.js`, `src/android/pipe-server.js`). On a TV the bridge is switched on
+  once, with the same notice as on a computer (Settings → Bridge switches it off; a store's
+  edition leaves it off until its owner switches it on), and its allowances start smaller: 5 GB a day,
+  2 GB for one member, 2 GB of disk. While the TV's own player covers the page, Android slows
+  the page down, and new asks are answered late.
+
+A Raspberry Pi is not a bridge.
 
 Seeder counts on the index can be stale, so a copy is judged by what arrives. If a torrent sends
 nothing within 20 seconds of Play (no peer sends its details, or no data before the first
@@ -265,8 +383,12 @@ Torflix has no telemetry. Its traffic is:
   keeps nothing of its own (Vercel's platform keeps its usual request logs). With it off
   (Settings → Browse), or when it cannot be reached, Torflix asks those sources itself, paced.
   Every request names Torflix and its repository in its User-Agent.
-- Posters load from TVmaze and Wikimedia image hosts. Turn them off in Settings → Browse.
-- On a TV, this repository's latest release on GitHub, once per start, for updates.
+- Poster images load from `static.tvmaze.com` and `*.wikimedia.org`; those two are the only
+  hosts the window may load from besides itself and the loopback stream server. Information
+  can be turned off in Settings → Browse.
+- On Android TV, this repository's latest release on GitHub, once per start, for updates.
+- On the desktop, Torflix checks the latest GitHub release for notes and updates at startup and
+  once a day while its window is visible. If you choose to download an update it also contacts GitHub.
 - With Share to TVs on, the players on the local network: it answers their searches (SSDP,
   UDP 1900) and serves its folders and videos to them on port 8327, to their addresses only.
 
@@ -408,6 +530,9 @@ src/shared/meta/ title information from Wikipedia, Wikidata and TVmaze (the app 
 meta/            the metadata service on Vercel
 src/android/     the Android backend and its bridge, and the page's `window.tp` over it (tp-shim.js)
 android/         the Android TV app: WebView window, Node process, TV player, updater
+src/pi/          the Raspberry Pi backend: the Android bridge's commands and events, and a picture fetcher
+pi/              the Raspberry Pi TV app (Python and pygame), its launcher and installer
+tools/pi/        the Raspberry Pi's Node runtime (Alpine, musl), the package, and its check without a Pi
 tools/make-icon.mjs  the icon generator
 tools/meta.mjs   the metadata service: try it locally, deploy it
 tools/android/   bundling the backend and pages, building Node.js and FFmpeg's audio decoders for Android, release APKs
@@ -423,4 +548,5 @@ in `commands.js`. Stream URLs carry a random per-run token.
 
 Torflix is under the MIT license or the Apache License 2.0, at your option
 ([LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE)). The FFmpeg decoders inside the
-APK are under the LGPL 2.1 or later, as above.
+APK are under the LGPL 2.1 or later, as above. Torflix is an experimental prototype, provided
+as is, without warranty: see the [disclaimer](#disclaimer-read-this-first).

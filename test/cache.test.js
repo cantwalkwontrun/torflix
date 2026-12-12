@@ -5,12 +5,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { Cache, diskBytes, managedCacheDir, TORRENT_STORAGE, torrentStoragePath } from '../src/main/cache.js';
+import { createHash } from 'node:crypto';
+import parseTorrent, { toTorrentFile } from 'parse-torrent';
+import { Cache, diskBytes, managedCacheDir, TORRENT_STORAGE, torrentStoragePath, verifyDownloadFolder } from '../src/main/cache.js';
+import { ResumeStore } from '../src/main/resume.js';
+import { Library } from '../src/main/library.js';
 import { Engine } from '../src/main/engine.js';
 import { createCore } from '../src/main/core.js';
 import { MediaTools } from '../src/main/media-tools.js';
 import { StreamServer } from '../src/main/stream-server.js';
-import { Library } from '../src/main/library.js';
 
 const MiB = 1024 * 1024;
 
@@ -40,6 +43,33 @@ function sparseFile(file, length, written) {
   fs.ftruncateSync(fd, length);
   fs.closeSync(fd);
 }
+
+test('clearing idle streaming data keeps episode progress and protects an explicitly queued file', async (t) => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'torflix-stream-cache-')));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cache = cacheOf(dir, { limitGb: null });
+  const library = new Library(path.join(dir, 'profile'));
+  cache.library = library;
+  const hash = 'c'.repeat(40), queuedHash = 'd'.repeat(40);
+  const row = { id: 'last', source: 'magnet:?xt=urn:btih:' + hash, infoHash: hash, fileIndex: 0,
+    torrentName: 'Fixture', title: 'Fixture.S01E02.mkv', sizeBytes: 6, playbackOnly: true };
+  const manual = { ...row, id: 'manual', infoHash: queuedHash, source: 'magnet:?xt=urn:btih:' + queuedHash, playbackOnly: false };
+  library.saveQueue({ items: [row, manual], current: row.id });
+  library.opened(row);
+  library.progress(hash, 0, { positionSecs: 32, durationSecs: 80, watchedSecs: 12 });
+  const streamFile = managedFile(dir, hash), queuedFile = managedFile(dir, queuedHash);
+  fs.writeFileSync(streamFile, 'pieces');
+  fs.writeFileSync(queuedFile, 'queued');
+  await cache.clear();
+  await library.flush();
+  const reopened = new Library(path.join(dir, 'profile'));
+  assert.equal(fs.existsSync(streamFile), false);
+  assert.equal(fs.existsSync(queuedFile), true);
+  assert.equal(reopened.get(hash, 0).watchTimeSecs, 12);
+  assert.equal(reopened.get(hash, 0).episode.episode, 2);
+  assert.equal(reopened.resumePosition(hash, 0), 32);
+  assert.equal(reopened.queue.current, row.id);
+});
 
 test('a partial download counts what it holds, not its length, against the size limit', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'torflix-cache-'));
@@ -71,33 +101,6 @@ test('over the limit, the oldest download nothing has open goes first', async (t
   // 8 MiB on disk, 5 MB allowed. Every torrent has the same filename.
   await cacheOf(dir, { limitGb: 0.005, open: [hashes[1]] }).enforce();
   assert.deepEqual(fs.readdirSync(path.join(dir, TORRENT_STORAGE)).sort(), [hashes[1], hashes[3]]);
-});
-
-test('clearing idle streaming data keeps episode progress and protects an explicitly queued file', async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'torflix-stream-cache-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const cache = cacheOf(dir, { limitGb: null });
-  const library = new Library(path.join(dir, 'profile'));
-  cache.library = library;
-  const hash = 'c'.repeat(40), queuedHash = 'd'.repeat(40);
-  const row = { id: 'last', source: 'magnet:?xt=urn:btih:' + hash, infoHash: hash, fileIndex: 0,
-    torrentName: 'Fixture', title: 'Fixture.S01E02.mkv', sizeBytes: 6, playbackOnly: true };
-  const manual = { ...row, id: 'manual', infoHash: queuedHash, source: 'magnet:?xt=urn:btih:' + queuedHash, playbackOnly: false };
-  library.saveQueue({ items: [row, manual], current: row.id });
-  library.opened(row);
-  library.progress(hash, 0, { positionSecs: 32, durationSecs: 80, watchedSecs: 12 });
-  const streamFile = managedFile(dir, hash), queuedFile = managedFile(dir, queuedHash);
-  fs.writeFileSync(streamFile, 'pieces');
-  fs.writeFileSync(queuedFile, 'queued');
-  await cache.clear();
-  await library.flush();
-  const reopened = new Library(path.join(dir, 'profile'));
-  assert.equal(fs.existsSync(streamFile), false);
-  assert.equal(fs.existsSync(queuedFile), true);
-  assert.equal(reopened.get(hash, 0).watchTimeSecs, 12);
-  assert.equal(reopened.get(hash, 0).episode.episode, 2);
-  assert.equal(reopened.resumePosition(hash, 0), 32);
-  assert.equal(reopened.queue.current, row.id);
 });
 
 test('both cleanup paths leave unrelated files in the selected folder alone', async (t) => {
@@ -132,6 +135,74 @@ test('both cleanup paths leave unrelated files in the selected folder alone', as
   }
 });
 
+test('a cache deleted from the same volume can be rebuilt, and a replacement needs an explicit selection', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'torflix-cache-volume-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dataDir = path.join(root, 'data');
+  const mount = path.join(root, 'mount');
+  fs.mkdirSync(mount);
+  const owned = await managedCacheDir(dataDir, mount);
+  fs.rmdirSync(owned);
+  await verifyDownloadFolder(dataDir, mount);
+  assert.equal(await managedCacheDir(dataDir, mount), owned);
+  assert.ok(fs.statSync(owned).isDirectory());
+
+  const original = path.join(root, 'original');
+  fs.renameSync(mount, original);
+  fs.mkdirSync(mount);
+  const personal = path.join(mount, 'personal.txt');
+  fs.writeFileSync(personal, 'personal');
+  await assert.rejects(verifyDownloadFolder(dataDir, mount), /registered Torflix cache is missing/);
+  await assert.rejects(managedCacheDir(dataDir, mount), /registered Torflix cache is missing/);
+  assert.deepEqual(fs.readdirSync(mount), ['personal.txt']);
+  const replacement = await managedCacheDir(dataDir, mount, { replaceMissing: true });
+  assert.notEqual(replacement, owned);
+  assert.equal(await managedCacheDir(dataDir, mount), replacement);
+  assert.ok(fs.existsSync(path.join(original, path.basename(owned))));
+  assert.equal(fs.readFileSync(personal, 'utf8'), 'personal');
+});
+
+test('the first cache scan moves legacy downloads into the size limit and Clear cache', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'torflix-legacy-scan-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dataDir = path.join(root, 'data');
+  const selected = path.join(root, 'selected');
+  fs.mkdirSync(selected);
+  const owned = await managedCacheDir(dataDir, selected);
+  const resume = new ResumeStore(path.join(dataDir, 'resume'));
+  const old = Buffer.alloc(MiB, 42);
+  const hashes = new Set();
+  const changed = Buffer.from(old);
+  changed[MiB / 2] = 0;
+  for (const [name, actual] of [['Film.mkv', old], ['Different contents.mkv', Buffer.alloc(MiB, 84)],
+    ['Edited.mkv', changed], ['Partial.mkv', old.subarray(0, MiB / 4)]]) {
+    const source = path.join(selected, name);
+    fs.writeFileSync(source, actual);
+    const torrentFile = Buffer.from(toTorrentFile({
+      info: { name, length: old.length, 'piece length': MiB / 4, private: 1,
+        pieces: Buffer.concat(Array(4).fill(createHash('sha1').update(old.subarray(0, MiB / 4)).digest())) },
+    }));
+    const { infoHash } = await parseTorrent(torrentFile);
+    hashes.add(infoHash);
+    await resume.saveMetadata({ infoHash, torrentFile });
+  }
+  const engine = new Engine({ downloadDir: owned, legacyDir: selected, legacyHashes: hashes, resume });
+  engine.parseTorrent = parseTorrent;
+  const library = { queue: { items: [] } };
+  const settings = { settings: { storage: { cacheLimitGb: null, cleanupAfterDays: null } } };
+  const cache = new Cache({ managedDir: owned, engine, library, settings });
+  const [hash] = hashes;
+  const usage = await cache.usage();
+  assert.equal(usage.files, 1);
+  assert.equal(usage.reclaimableDownloads, 1);
+  assert.equal(usage.bytes, diskBytes(fs.statSync(path.join(engine.storagePath(hash), 'Film.mkv'))));
+  assert.equal(fs.existsSync(path.join(selected, 'Film.mkv')), false);
+  assert.equal((await cache.clear()).removedDownloads, 1);
+  assert.deepEqual(fs.readFileSync(path.join(selected, 'Edited.mkv')), changed);
+  assert.deepEqual(fs.readFileSync(path.join(selected, 'Partial.mkv')), old.subarray(0, MiB / 4));
+  assert.deepEqual(fs.readFileSync(path.join(selected, 'Different contents.mkv')), Buffer.alloc(MiB, 84));
+});
+
 test('shared startup registers the cache, records legacy hashes and clears only managed files', async (t) => {
   t.mock.method(Engine.prototype, 'start', async () => {});
   t.mock.method(StreamServer.prototype, 'listen', async () => {});
@@ -150,7 +221,7 @@ test('shared startup registers the cache, records legacy hashes and clears only 
   const first = await init();
   t.after(() => first.preloader.destroy());
   const cache = first.engine.downloadDir;
-  assert.equal(path.dirname(cache), fs.realpathSync(downloadDir));
+  assert.equal(fs.realpathSync.native(path.dirname(cache)), fs.realpathSync.native(downloadDir));
   assert.ok(first.engine.legacyHashes.has(hash));
   const film = managedFile(cache, hash);
   fs.writeFileSync(film, Buffer.alloc(MiB, 1));
@@ -194,4 +265,28 @@ test('an expiry scan rechecks a pack when a fresh sibling arrives during the sca
   cache.offline.items.push({ infoHash, expired: false });
   await scan;
   assert.equal(fs.readFileSync(file, 'utf8'), 'keep the fresh episode');
+});
+
+test('an interrupted cache registration can be retried without overwriting a concurrent winner', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'torflix-registration-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const data = path.join(root, 'profile');
+  const registry = path.join(data, 'cache-roots');
+  const write = fs.promises.writeFile;
+  const fail = t.mock.method(fs.promises, 'writeFile', async (file, value, options) => {
+    if (path.dirname(file) !== registry) return write(file, value, options);
+    await write(file, value.slice(0, 6), options);
+    throw Object.assign(new Error('Disk full'), { code: 'ENOSPC' });
+  });
+  await assert.rejects(managedCacheDir(data, root), { code: 'ENOSPC' });
+  fail.mock.restore();
+  assert.deepEqual(fs.readdirSync(registry), []);
+  const [a, b] = await Promise.all([managedCacheDir(data, root), managedCacheDir(data, root)]);
+  assert.equal(a, b);
+  const [record] = fs.readdirSync(registry);
+  fs.writeFileSync(path.join(registry, record), 'broken');
+  await assert.rejects(managedCacheDir(data, root), /Invalid Torflix/);
+  const replacement = await managedCacheDir(data, root, { replaceMissing: true });
+  assert.notEqual(replacement, a);
+  assert.equal(await managedCacheDir(data, root), replacement);
 });

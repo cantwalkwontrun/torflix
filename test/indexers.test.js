@@ -159,6 +159,23 @@ test('every index failing is one readable error, and nothing is cached', async (
   assert.ok(f.calls.length > calls, 'a failure is asked again, not served from the cache');
 });
 
+test('nothing found while an index failed is not kept: the next ask goes to the indexes again', async () => {
+  const f = fakeFetch({ 'api.knaben.org': new TypeError('fetch failed'), 'apibay.org': [] });
+  const svc = new SearchService({ settings, fetchImpl: f.impl });
+  const first = await svc.quick('Some Show S08E03', { categories: [5000] });
+  assert.equal(first.results.length, 0, 'the index that answered had nothing');
+  const calls = f.calls.length;
+  await svc.quick('Some Show S08E03', { categories: [5000] });
+  assert.ok(f.calls.length > calls, 'asked again, not served from the cache');
+  // Every index answered and found nothing: that answer is kept.
+  const g = fakeFetch({ 'api.knaben.org': { hits: [] }, 'apibay.org': [] });
+  const kept = new SearchService({ settings, fetchImpl: g.impl });
+  await kept.quick('nothing at all');
+  const before = g.calls.length;
+  await kept.quick('nothing at all');
+  assert.equal(g.calls.length, before, 'a complete answer comes from the cache');
+});
+
 test('a finished search is kept, and a cancelled one stops asking', async () => {
   const f = fakeFetch({ 'api.knaben.org': { hits: [knabenHit()] }, 'apibay.org': 'hang' });
   const svc = new SearchService({ settings, fetchImpl: f.impl });
@@ -253,6 +270,23 @@ test('optional sources use only their named origin and filter categories', async
   assert.equal(html.init.headers.Accept, 'text/html');
   assert.ok(f.calls.every((call) => call.init.redirect === 'error'));
   assert.ok(rarbg.gapMs >= 2000);
+});
+
+test('web search uses the indexes supported by the metadata proxy', async () => {
+  const f = fakeFetch({ 'api.knaben.org': { hits: [] }, 'apibay.org': [] });
+  const settings = { settings: defaultSettings() };
+  Object.assign(settings.settings.search, { theRarBg: true, kickassTorrents: true, knaben1337x: true });
+  const search = new SearchService({ settings, platform: 'web', fetchImpl: f.impl });
+  await search.quick('synthetic');
+  assert.deepEqual(f.calls.map(({ host }) => host).sort(), ['api.knaben.org', 'apibay.org']);
+});
+
+test('web search ranks video using browser playback support', async () => {
+  const source = { id: 'fixture', name: 'Fixture', host: 'fixture', gapMs: 0,
+    search: async () => [{ title: 'Fixture 2026 1080p WEB-DL x265', infohash: 'a'.repeat(40), categories: [2000] }] };
+  const search = new SearchService({ platform: 'web', sources: [source] });
+  const result = await search.quick('fixture');
+  assert.equal(result.results[0].quality.playable, 'needsFullPlayer');
 });
 
 test('optional index settings default off and change which cached searches apply', async () => {
@@ -408,17 +442,20 @@ test('the preferred language filters before ranking and merges language tags fro
   assert.equal((await search()).results[0].key, 'a'.repeat(40));
   settings.settings.search.audioLanguage = 'en';
   const english = await search();
-  assert.deepEqual(english.results.map((r) => r.key), ['b'.repeat(40)]);
-  assert.deepEqual(english.results[0].audioLanguages, ['en']);
-  assert.equal(english.excludedAudioLanguage, 2);
+  assert.deepEqual(english.results.map((r) => r.key), ['c'.repeat(40)]);
+  assert.deepEqual(english.results[0].audioLanguages, []);
+  assert.equal(english.excludedAudioLanguage, 1);
   assert.equal(english.audioLanguage, 'en');
-  const [film] = groupResults(english.results, 'movie');
+  settings.settings.search.resultsPerSearch = 3;
+  const copies = (await search()).results;
+  assert.deepEqual(copies.find((copy) => copy.key === 'b'.repeat(40)).audioLanguages, ['en']);
+  const [film] = groupResults(copies, 'movie');
   const browse = { titles: new Map([[film.key, film]]) };
   const titles = new Titles({ browse, search: service,
     metadata: { peek: () => null }, library: { list: () => [] } });
-  assert.deepEqual(titles.page(film).torrents.map((copy) => copy.key), ['b'.repeat(40)]);
+  assert.deepEqual(titles.page(film).torrents.map((copy) => copy.key), ['c'.repeat(40), 'b'.repeat(40)]);
   browse.titles.delete(film.key);
-  assert.deepEqual((await titles.findCopies(film)).torrents.map((copy) => copy.key), ['b'.repeat(40)]);
+  assert.deepEqual((await titles.findCopies(film)).torrents.map((copy) => copy.key), ['c'.repeat(40), 'b'.repeat(40)]);
   settings.settings.search.audioLanguage = '';
   assert.equal((await search()).results[0].key, 'a'.repeat(40));
 });

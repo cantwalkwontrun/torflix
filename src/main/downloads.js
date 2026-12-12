@@ -328,7 +328,8 @@ export class Downloads {
     if (!t || t.destroyed) return;
     const watched = stream && stream.entry === entry;
     // Also a torrent watched before that a title page is getting ready to play again.
-    const needed = watched || entry.bgSelected.size > 0 || entry.warming;
+    // Or one the bridge is fetching for a browser tab (bridge.js).
+    const needed = watched || entry.bgSelected.size > 0 || entry.warming || entry.bridging;
     if (needed) {
       if (entry.bgSelected.size) entry.seedingSince = null;
       if (!watched || !stream.offlineOnly || entry.bgSelected.size > 0 || entry.warming) entry.wake?.();

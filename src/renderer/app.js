@@ -4,7 +4,7 @@
 // reached from the rail or with Back/Forward (Alt+←/→, the mouse's side buttons). The search
 // page keeps its results. Leaving the player keeps the stream open; coming back resumes it.
 
-import { h, replace, setIfChanged } from './lib/dom.js';
+import { h, replace, icon, ICONS, setIfChanged } from './lib/dom.js';
 import { closeChoiceMenu } from './lib/choice-menu.js';
 import { Nav, VIEWS } from './lib/nav.js';
 import { toast } from './lib/toast.js';
@@ -27,10 +27,22 @@ import { LibraryView } from './views/library.js';
 import { DownloadsView } from './views/downloads.js';
 import { FilesView } from './views/files.js';
 import { SettingsView } from './views/settings.js';
+import { CommunityView } from './views/community.js';
+import { Discussion, titleNamed, titleOf } from './views/discussion.js';
 import { Player } from './views/player.js';
+import { UpdateNotice } from './views/updates.js';
+import { BridgePrompt } from './views/bridge-prompt.js';
+import { PrototypeNotice } from './views/prototype-notice.js';
+import { APP_URL, appLink } from '../shared/app-link.js';
 import { isAndroid, startTv } from './lib/tv.js';
 
 const api = window.tp;
+const updates = api.platform !== 'web' && api.checkForUpdates ? new UpdateNotice(api) : null;
+// In a browser tab, somebody who has not joined is told what joining gets them, when they play.
+const bridgePrompt = api.platform === 'web' ? new BridgePrompt(api, { onJoin: () => navigate('community') }) : null;
+// In a browser tab, Torflix says it is an experimental prototype: a notice and a tag in the rail.
+const prototypeNotice = api.platform === 'web' ? new PrototypeNotice(api) : null;
+/** On Android TV, the TV's own player plays the video (see player.js). */
 const android = isAndroid(api);
 const native = android ? (window.tpNative ?? null) : null;
 const tvLayout = android && native?.usesTvLayout?.() !== false;
@@ -67,6 +79,7 @@ function defaults() {
     playback: { defaultSpeed: 1, autoplayNext: true, resumePosition: true, optimizeQueue: false, keepCourseOrder: true, subtitlesByDefault: false },
     search: { hideAdult: true, preloadTopResult: false, resultsPerSearch: 100 },
     browse: { enabled: true, fetchInfo: true, region: 'US', metaService: 'https://torflix-meta.vercel.app' },
+    community: { service: 'https://torflix-social.vercel.app' },
     advanced: { debugOverlay: true },
   };
 }
@@ -81,6 +94,7 @@ const rail = new Rail(document.getElementById('rail'), {
   onNavigate: (view) => navigate(view),
   onBack: () => nav.back(),
   onForward: () => nav.forward(),
+  onPrototype: prototypeNotice ? () => prototypeNotice.show() : null,
   offline: offlineEnabled,
 });
 
@@ -88,8 +102,63 @@ const searchFor = (query, kind = 'all') => {
   nav.go({ view: 'search', searchId: null });
   searchView.search(query, { kind, replaceEntry: true });
 };
+/** Plays a member's post, and tells the community it was played (once a day counts). */
+function playPost(post) {
+  openLink(post.magnet, { infoHash: post.infoHash, play: true });
+  api.social('play', { id: post.id }).catch(() => {});
+}
+
+const communityView = new CommunityView(views.community, {
+  api,
+  onPlay: playPost,
+  onError,
+  onNotice: (message) => toast(message),
+});
+
+/** What every discussion (a title page's, the player's) needs of the app. */
+const discussionOpts = {
+  api,
+  onError,
+  onNotice: (message) => toast(message),
+  onJoin: () => navigate('community'),
+  onMember: (address) => {
+    navigate('community');
+    communityView.openProfile(address);
+  },
+};
+
+// Beside the player: what members say about the video that is playing.
+const discussionBody = h('div.discussion');
+const discussionPanel = h(
+  'aside.discussion-panel',
+  { 'aria-label': 'Discussion', hidden: true },
+  h('div.queue-head', null, h('h2', null, 'Discussion'), h('button.btn.icon-btn', { type: 'button', title: 'Hide the discussion', 'aria-label': 'Hide the discussion', onclick: () => toggleDiscussion(false) }, icon(ICONS.close, { size: 16 }))),
+  discussionBody,
+);
+views.player.append(discussionPanel);
+const playerDiscussion = new Discussion(discussionBody, discussionOpts);
+
+function showPlayerDiscussion() {
+  const info = state.playing?.info;
+  if (!info || discussionPanel.hidden) return;
+  const source = state.queue.items.find((i) => i.id === state.playing.itemId)?.source;
+  const name = info.torrentName || info.fileName;
+  playerDiscussion.show({
+    title: titleOf(name),
+    copy: /^[0-9a-f]{40}$/i.test(info.infoHash ?? '') ? { infoHash: info.infoHash.toLowerCase(), magnet: typeof source === 'string' && source.startsWith('magnet:') ? source : null, name } : null,
+  });
+}
+
+function toggleDiscussion(on = discussionPanel.hidden) {
+  discussionPanel.hidden = !on;
+  views.player.classList.toggle('with-discussion', on);
+  if (on) showPlayerDiscussion();
+}
+
 const browseView = new BrowseView(views.browse, {
   api,
+  onPlayPost: playPost,
+  onCommunity: () => navigate('community'),
   onPlay: (tor) => playSource(Q.torrentSpec(tor)),
   onOpenTitle: (t) => openTitle(t, 'browse'),
   onSearch: searchFor,
@@ -110,6 +179,15 @@ const titleView = new TitleView(views.title, {
   onOpenTitle: (t) => openTitle(t, 'title'),
   browseTitles: () => browseView.allTitles(),
   onError,
+  onDiscussion: (el, name) => {
+    // Without Social the "Members' reviews" section goes too: the stylesheet hides it with
+    // :has(), which TV WebViews older than 105 lack.
+    const section = el.closest('.title-social');
+    if (section) section.hidden = !settings().community?.service;
+    if (!settings().community?.service) return;
+    const title = titleNamed(name);
+    if (title) new Discussion(el, discussionOpts).show({ title, headings: false });
+  },
 });
 
 /** What the page that opened a title knew of it (a Browse title, a search result), by key. */
@@ -233,6 +311,7 @@ const filesView = new FilesView(views.files, {
 
 const settingsView = new SettingsView(views.settings, {
   api,
+  onCheckUpdates: updates ? () => updates.check(true) : null,
   onChanged: applySettings,
   onViewDownloads: downloadsView ? () => nav.go({ view: 'downloads' }) : null,
   onError,
@@ -241,16 +320,17 @@ const settingsView = new SettingsView(views.settings, {
 function applySettings(view, message) {
   if (view.revision < state.settings?.revision) return;
   const indexesChanged = indexScope(view.settings.search) !== indexScope(state.settings?.settings?.search);
-  const browseChanged = view.settings.browse.enabled !== (state.settings?.settings?.browse.enabled ?? true);
   state.settings = view;
   settingsView.setView(view);
+  updateRail();
+  browseView.setEnabled(view.settings.browse.enabled);
+  browseView.setFilterSettings(view.settings);
   if (indexesChanged) {
     titleSeeds.clear();
     titleView.invalidate();
     if (nav.current.view === 'search') searchView.show(nav.current.searchId ?? null);
     if (nav.current.view === 'title') titleView.show(nav.current);
   }
-  if ((browseChanged || indexesChanged) && currentView === 'browse') browseView.load({ refresh: true });
   if (message) toast(message);
 }
 
@@ -260,6 +340,16 @@ const player = new Player(stage, {
   onEnded: () => onEnded(),
   onNext: () => playNext(),
   onPrev: () => playPrevious(),
+  onTop: (bar) => {
+    if (!settings().community?.service) return;
+    bar.append(h('button.btn.secondary.small.discussion-toggle', { type: 'button', title: 'Reviews and comments from Torflix Social', onclick: () => toggleDiscussion() }, 'Discussion'));
+  },
+  onUnplayable: (info) => {
+    const p = state.playing;
+    if (!p || p.info.streamId !== info.streamId) return false;
+    const item = state.queue.items.find((i) => i.id === p.itemId);
+    return item ? switchCopy(item, 'this player cannot decode it', state.queue, { undecodable: true }) : false;
+  },
   onNoData: (info) => {
     const p = state.playing;
     if (!p || p.info.streamId !== info.streamId) return;
@@ -287,6 +377,7 @@ function itemFor(torrent, file) {
 function navigate(view) {
   if (view === 'browse') {
     closeChoiceMenu(false);
+    browseView.resetFilters();
     nav.go({ view });
     views.browse.scrollTop = 0;
   } else if (view === 'search') nav.go({ view: 'search', searchId: searchView.currentId ?? null });
@@ -318,6 +409,7 @@ function showView(entry) {
   if (leaving === 'library' && entry.view !== 'library') libraryView.focusFile = null;
   if (entry.view === 'library') libraryView.refresh(entry.file ?? null);
   if (entry.view === 'downloads') downloadsView?.refresh();
+  if (entry.view === 'community') communityView.show();
   if (entry.view === 'settings') settingsView.refresh();
   if (entry.view === 'open' && !android) setTimeout(() => openView.focus(), 0);
   // On Android, focusing the field immediately would open the on-screen keyboard.
@@ -336,6 +428,8 @@ function updateRail() {
     hasTorrent: state.torrents.length > 0,
     playing: state.playing !== null,
     upcoming: Q.upcoming(state.queue).length,
+    // Social switched off (or not in this edition): no Social page to go to.
+    social: Boolean(settings().community?.service),
   });
 }
 
@@ -498,6 +592,7 @@ async function playItem(item, queue = state.queue, { switching = false, start = 
   const seq = ++playSeq;
   const queueAtPress = state.queue;
   const pressedAt = performance.now();
+  if (!switching) void bridgePrompt?.offer();
   if (!switching) copyRun = { tried: new Set(), switches: 0, keep: start?.offlineOnly === true, toldNone: false, start };
   if (item.infoHash) copyRun.tried.add(item.infoHash.toLowerCase());
   markBusy([item.source, item.infoHash], true);
@@ -545,7 +640,17 @@ async function playItem(item, queue = state.queue, { switching = false, start = 
       if (native) player.prepareNative(seq, item.title);
     }
     queue = Q.queueAfterOpening(queueAtPress, queue, state.queue, item.id);
-    const stillQueued = queue.items.some((row) => row.id === item.id);
+    // A season pack only identifies the file after opening. Keep an explicit
+    // playlist row in its original position instead of replacing it with a cursor.
+    const openingRow = queue.items.find((row) => row.id === item.id);
+    if (openingRow?.playbackOnly) {
+      const saved = queue.items.find((row) => !row.playbackOnly && row.infoHash === info.infoHash && row.fileIndex === info.fileIndex);
+      if (saved) {
+        queue = Q.removeItems(queue, [item.id]);
+        item = saved;
+      }
+    }
+    const stillQueued = Boolean(openingRow);
     copyRun.tried.add(info.infoHash.toLowerCase());
     // The same stream again (Play pressed twice, or a copy already playing): keep watching, no
     // reload; it is this item's now.
@@ -570,11 +675,13 @@ async function playItem(item, queue = state.queue, { switching = false, start = 
       torrentName: info.torrentName,
       sizeBytes: info.length,
     });
-    // An episode of a pack that was queued already: one row for it, the one playing.
+    // An explicit queue item can also resolve to a file already in the queue.
     const twins = patched.items.filter((i) => i.id !== item.id && i.infoHash === info.infoHash && i.fileIndex === info.fileIndex).map((i) => i.id);
-    if (twins.length > 0) patched = Q.removeItems(patched, twins);
+    if (stillQueued && twins.length > 0) patched = Q.removeItems(patched, twins);
     // Playing is set before the queue redraws, so its row says Playing, not Last played.
     state.playing = { info, itemId: item.id, ended: false };
+    // The discussion panel, if open, follows the video.
+    showPlayerDiscussion();
     // The video first; the queue is saved meanwhile.
     replace(stage, player.el);
     player.load(info, seq);
@@ -588,7 +695,9 @@ async function playItem(item, queue = state.queue, { switching = false, start = 
     if (native && (!previous || opened)) player.cancelNative(seq);
     if (!previous || state.playing !== previous || opened) {
       state.playing = null;
-      showIdleStage(err.message);
+      updateRail();
+      // A browser tab can offer the app when it cannot reach a copy itself.
+      showIdleStage(err.message, api.platform === 'web' ? item : null);
     }
     onError(err);
     return { state: 'failed', kind: err.kind };
@@ -605,22 +714,27 @@ const shortName = (name) => (name.length > 60 ? `${name.slice(0, 57)}…` : name
  * The copy playing sent nothing in time: the next copy of the same film or episode that Browse
  * or a search knows about plays instead, in its place in the queue. A toast says so and offers
  * to go back; after a few copies, or with none left, the current one keeps trying.
+ *
+ * `undecodable`: the copy arrived but the player cannot decode it (HEVC in a browser, say).
+ * Then the next copy is the best one in a format the player takes, and with none the player
+ * says why it stopped. Returns whether another copy was started.
  */
-function switchCopy(item, why, intended = state.queue) {
+function switchCopy(item, why, intended = state.queue, { undecodable = false } = {}) {
   const run = copyRun;
-  if (run.keep || !settings().playback.switchDeadCopies) return;
+  if (run.keep || !settings().playback.switchDeadCopies) return false;
   const name = item.torrentName ?? item.title;
   if (item.infoHash) run.tried.add(item.infoHash.toLowerCase());
-  const next = run.switches < MAX_SWITCHES
-    ? otherCopies(name, [...browseView.knownTorrents(), ...titleView.knownTorrents(), ...searchView.knownResults()],
-      run.tried, run.start?.episode?.year, settings().search?.audioLanguage)[0]
-    : null;
+  const others = run.switches < MAX_SWITCHES ? otherCopies(name, [...browseView.knownTorrents(), ...titleView.knownTorrents(), ...searchView.knownResults()], run.tried, run.start?.episode?.year, settings().search?.audioLanguage) : [];
+  // After a file that could not be decoded, only a copy that should decode is worth starting.
+  const decodes = (c) => c.quality.playable === 'plays' || (c.quality.playable === 'likely' && !/(x|h[ .]?)265|hevc/i.test(c.title));
+  const next = undecodable ? (others.find((c) => c.quality.playable === 'plays') ?? others.find(decodes) ?? null) : (others[0] ?? null);
   if (!next) {
+    if (undecodable) return false;
     if (!run.toldNone) {
       run.toldNone = true;
       toast(run.switches > 0 ? `No copy has sent anything yet; still trying “${shortName(name)}”.` : `“${shortName(name)}” has sent nothing yet (${why}), and no other copy of it is known. Still trying.`, { ms: 8000 });
     }
-    return;
+    return false;
   }
   let start = run.start;
   const identity = parseRelease(name);
@@ -649,7 +763,7 @@ function switchCopy(item, why, intended = state.queue) {
   // Only the dead copy stops: a video still playing while it was opening keeps playing.
   if (state.playing?.itemId === item.id) stopPlayback();
   saveQueue(queue);
-  toast(`“${shortName(name)}” sent nothing in ${NO_DATA_MS / 1000} seconds (${why}). Trying “${shortName(next.title)}”.`, {
+  toast(undecodable ? `This player cannot decode “${shortName(name)}”, so another copy is playing: “${shortName(next.title)}”.` : `“${shortName(name)}” sent nothing in ${NO_DATA_MS / 1000} seconds (${why}), so another copy is playing: “${shortName(next.title)}”.`, {
     ms: 12_000,
     action: 'Undo',
     onAction: () => {
@@ -732,7 +846,11 @@ function stopPlayback() {
   updateRail();
 }
 
-function showIdleStage(message = null) {
+/**
+ * The stage with nothing on it, and why. `offerApp`: a play a browser tab could not start,
+ * offered to Torflix on this computer (src/shared/app-link.js), with where to get it.
+ */
+function showIdleStage(message = null, offerApp = null) {
   stage.classList.add('idle');
   replace(
     stage,
@@ -741,7 +859,13 @@ function showIdleStage(message = null) {
       null,
       h('h2', null, 'Nothing playing'),
       h('p', null, message ?? 'Pick something on Browse, or search for a film, show, album, or lecture.'),
-      h('button.btn.primary', { type: 'button', onclick: () => navigate('search') }, 'Search'),
+      h(
+        'div.placeholder-actions',
+        null,
+        offerApp ? h('a.btn.primary', { href: appLink({ source: offerApp.source, infoHash: offerApp.infoHash }), title: 'Opens this torrent in Torflix on this computer' }, 'Play in the Torflix app') : null,
+        offerApp ? h('a.btn.secondary', { href: APP_URL, target: '_blank', rel: 'noopener' }, 'Get the app') : null,
+        h(offerApp ? 'button.btn.secondary' : 'button.btn.primary', { type: 'button', onclick: () => navigate('search') }, 'Search'),
+      ),
     ),
   );
 }
@@ -930,4 +1054,9 @@ window.addEventListener('drop', async (e) => {
   showView(nav.current);
   if (tvLayout) androidNavigation.ensureFocus();
   api.rendererReady().catch(() => {});
+  prototypeNotice?.offer();
+  if (updates && !native) {
+    void updates.check();
+    setInterval(() => { if (!document.hidden) void updates.check(); }, 24 * 60 * 60 * 1000);
+  }
 })();

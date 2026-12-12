@@ -4,6 +4,7 @@ package io.torflix.app
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -56,7 +57,7 @@ class MainActivity : Activity(), NodeBackend.Listener, Updater.Listener {
     companion object {
         private const val TAG = "TorflixPage"
         private const val START_TIMEOUT_MS = 45_000L
-        /** The same artwork hosts as on the desktop. */
+        /** Poster images come from these two keyless sources, as on the desktop. */
         private val IMAGE_HOSTS = Regex("""(^|\.)(tvmaze\.com|wikimedia\.org)$""")
 
         private var current: WeakReference<MainActivity>? = null
@@ -70,9 +71,10 @@ class MainActivity : Activity(), NodeBackend.Listener, Updater.Listener {
     private val main = Handler(Looper.getMainLooper())
     private val tvLayout by lazy {
         val mode = resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK
-        mode == Configuration.UI_MODE_TYPE_TELEVISION ||
-            packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+        mode == Configuration.UI_MODE_TYPE_TELEVISION || packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
     }
+    private var updatePrompt: AlertDialog? = null
+    private var promptState: Updater.State? = null
     private lateinit var web: WebView
     private lateinit var status: TextView
     private lateinit var startupPanel: LinearLayout
@@ -154,7 +156,7 @@ class MainActivity : Activity(), NodeBackend.Listener, Updater.Listener {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        web.invalidate()
+        if (::web.isInitialized) web.invalidate()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -163,7 +165,43 @@ class MainActivity : Activity(), NodeBackend.Listener, Updater.Listener {
     }
 
     override fun onUpdateState(state: Updater.State) {
-        update.show(state)
+        if (promptState == state && updatePrompt?.isShowing == true) return
+        updatePrompt?.dismiss()
+        updatePrompt = null
+        promptState = null
+        val details = when (state) {
+            is Updater.State.Available -> state.release.version to state.release.notes
+            is Updater.State.Notes -> state.version to state.notes
+            else -> null
+        }
+        if (details == null && state !is Updater.State.NeedsPermission) {
+            update.show(state)
+            return
+        }
+        update.show(Updater.State.Idle)
+        promptState = state
+        val builder = AlertDialog.Builder(this)
+        if (details != null) {
+            val (version, notes) = details
+            val detail = when {
+                state is Updater.State.Available -> R.string.update_official_build
+                version == BuildConfig.VERSION_NAME -> R.string.update_current
+                else -> R.string.update_no_package
+            }
+            builder.setTitle(getString(R.string.update_whats_new, version))
+                .setMessage(getString(R.string.update_notes_body, BuildConfig.VERSION_NAME,
+                    notes.ifBlank { getString(R.string.update_no_notes) }, getString(detail)))
+            if (state is Updater.State.Available) {
+                builder.setPositiveButton(R.string.update_download_action) { _, _ -> Updater.ok(this) }
+            }
+        } else {
+            builder.setTitle(R.string.update_install_permission).setMessage(R.string.update_permission)
+                .setPositiveButton(R.string.update_open_settings) { _, _ -> Updater.ok(this) }
+        }
+        val dismiss = if (state is Updater.State.Notes) R.string.update_close_action else R.string.update_later_action
+        updatePrompt = builder.setNegativeButton(dismiss) { _, _ -> Updater.later(this) }
+            .setOnCancelListener { Updater.later(this) }.show()
+        updatePrompt?.getButton(AlertDialog.BUTTON_NEGATIVE)?.requestFocus()
     }
 
     private fun startEngine(restart: Boolean = false) {
@@ -226,6 +264,12 @@ class MainActivity : Activity(), NodeBackend.Listener, Updater.Listener {
         val key = event.keyCode
         if (Updater.state !is Updater.State.Idle) {
             // The update screen has the remote: OK goes on, Back puts the update off.
+            if (event.action == KeyEvent.ACTION_DOWN && update.visibility == View.VISIBLE) {
+                when (key) {
+                    KeyEvent.KEYCODE_DPAD_UP -> update.scrollPage(View.FOCUS_UP)
+                    KeyEvent.KEYCODE_DPAD_DOWN -> update.scrollPage(View.FOCUS_DOWN)
+                }
+            }
             if (event.action == KeyEvent.ACTION_UP) {
                 when (key) {
                     KeyEvent.KEYCODE_BACK -> Updater.later(this)
@@ -262,6 +306,7 @@ class MainActivity : Activity(), NodeBackend.Listener, Updater.Listener {
     }
 
     override fun onDestroy() {
+        updatePrompt?.dismiss()
         main.removeCallbacks(startTimeout)
         NodeBackend.removeListener(this)
         loadedBridge = null
@@ -338,23 +383,13 @@ class MainActivity : Activity(), NodeBackend.Listener, Updater.Listener {
         override fun getDefaultVideoPoster(): Bitmap = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
     }
 
-    /** `window.tpNative`. Storage queries run on the WebView thread; UI changes post to the main thread. */
+    /** `window.tpNative`. Called on a WebView thread; everything runs on the main thread. */
     private inner class NativeBridge {
         @JavascriptInterface
         fun usesTvLayout(): Boolean = tvLayout
 
         @JavascriptInterface
-        fun storageVolumes(): String {
-            val bridge = NodeBackend.bridge
-            return DownloadVolumes.snapshot(applicationContext, bridge?.volumeId, bridge?.downloadDirectory)
-        }
-
-        @JavascriptInterface
-        fun selectStorageVolume(id: String): Boolean {
-            val active = NodeBackend.bridge?.let { DownloadVolumes.Target(it.volumeId, it.downloadDirectory) }
-            return DownloadVolumes.select(applicationContext, id, active)
-        }
-
+        fun checkForUpdates() { runOnUiThread { Updater.check(this@MainActivity, manual = true) } }
 
         /** Play was pressed: the TV's player opens now and waits for the stream (`play`). */
         @JavascriptInterface
@@ -383,6 +418,37 @@ class MainActivity : Activity(), NodeBackend.Listener, Updater.Listener {
         fun stop() {
             main.post { PlayerActivity.closeFromApp(null) }
         }
+
+        @JavascriptInterface
+        fun storageVolumes(): String {
+            val bridge = NodeBackend.bridge
+            return DownloadVolumes.snapshot(applicationContext, bridge?.volumeId, bridge?.downloadDirectory)
+        }
+
+        @JavascriptInterface
+        fun selectStorageVolume(id: String): Boolean {
+            val active = NodeBackend.bridge?.let { DownloadVolumes.Target(it.volumeId, it.downloadDirectory) }
+            return DownloadVolumes.select(applicationContext, id, active)
+        }
+
+        @JavascriptInterface
+        fun requestStorageCache(request: Int, clearId: String, expectedDirectory: String): Boolean = runCatching {
+            val bridge = NodeBackend.bridge ?: return false
+            val active = DownloadVolumes.Target(bridge.volumeId, bridge.downloadDirectory)
+            val targets = DownloadVolumes.cacheTargets(applicationContext, active)
+            if (clearId.isNotEmpty() && (0 until targets.length()).none { index ->
+                val target = targets.getJSONObject(index)
+                target.optString("id") == clearId && target.optString("directory") == expectedDirectory &&
+                    target.optBoolean("writable")
+            }) return false
+            Rpc.storageCache(bridge, JSONArray().put(targets).put(clearId)) { result ->
+                if (loadedBridge === bridge && bridge === NodeBackend.bridge && !leaving && !isDestroyed) {
+                    emitToPage("storage-cache", JSONObject().put("request", request)
+                        .put("result", result ?: JSONObject.NULL))
+                }
+            }
+            true
+        }.getOrDefault(false)
 
         @JavascriptInterface
         fun openLink(url: String) {

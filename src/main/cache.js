@@ -3,63 +3,126 @@
 // The download cache: how much space it uses, what can be cleared safely (finished, unqueued
 // downloads nothing has open), and the automatic limits (size cap, expiry of old downloads).
 
+import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import filenameReservedRegex from 'filename-reserved-regex';
 import { fileKind, magnetHash, MAX_TORRENT_LINK_LENGTH } from '../shared/files.js';
+import { EngineError } from './engine-error.js';
+import { checkFolder } from './settings.js';
+
+const CACHE_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const cachePath = (root, id) => path.join(root, 'Torflix-cache-' + id);
+// This marker lives beside the cache, so clearing its contents keeps the volume identity.
+const volumeMarker = (root, id) => path.join(root, '.torflix-volume-' + id);
+
+async function cacheStat(file) {
+  return fsp.lstat(file).catch((error) => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+}
+
+function cacheRecord(dataDir, canonical) {
+  const key = createHash('sha256').update(process.platform === 'win32' ? canonical.toLowerCase() : canonical).digest('hex');
+  return path.join(dataDir, 'cache-roots', key);
+}
+
+// Path-only offline entries predate volume binding. Never give those jobs to
+// a replacement mounted at the same path, even after another restart.
+export function originalCache(dataDir, cacheDir) {
+  const canonical = path.dirname(cacheDir);
+  try {
+    const id = fs.readFileSync(cacheRecord(dataDir, canonical) + '.original', 'utf8');
+    return CACHE_ID.test(id) ? cachePath(canonical, id) : null;
+  } catch (error) {
+    if (error.code === 'ENOENT') return cacheDir;
+    throw error;
+  }
+}
 
 // The selected folder may contain personal files. Only a directory created by this
 // installation and identified in its private profile belongs to the cache.
-export async function managedCacheDir(dataDir, root, { requireRegisteredCache = false, inspect = false } = {}) {
+export async function managedCacheDir(dataDir, root, { inspect = false, replaceMissing = false } = {}) {
   const canonical = await fsp.realpath(root);
-  const key = createHash('sha256').update(process.platform === 'win32' ? canonical.toLowerCase() : canonical).digest('hex');
-  const registry = path.join(dataDir, 'cache-roots');
-  const record = path.join(registry, key);
-  let id;
-  try {
-    id = await fsp.readFile(record, 'utf8');
-  } catch (err) {
-    if (err.code !== 'ENOENT') throw err;
-    // A first-time destination has no registered cache yet. Check its parent without
-    // allocating a directory or a profile record until the destination is chosen.
-    if (inspect) return canonical;
-    await fsp.mkdir(registry, { recursive: true });
-    id = randomUUID();
-    await fsp.mkdir(path.join(canonical, 'Torflix-cache-' + id));
-    try {
-      await fsp.writeFile(record, id, { flag: 'wx' });
-    } catch (err) {
-      if (err.code !== 'EEXIST') throw err;
-      await fsp.rmdir(path.join(canonical, 'Torflix-cache-' + id));
-      return managedCacheDir(dataDir, canonical, { requireRegisteredCache });
-    }
-  }
-  if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) throw new Error('Invalid Torflix cache location.');
-  const dir = path.join(canonical, 'Torflix-cache-' + id);
-  // A mount path or drive letter can now belong to a different disk.
-  // New registrations created their cache before writing the profile record above.
-  if (!requireRegisteredCache && !inspect) await fsp.mkdir(dir, { recursive: true });
-  const folder = await fsp.lstat(dir).catch((error) => {
-    if ((requireRegisteredCache || inspect) && error.code === 'ENOENT') throw new Error('The previously registered Torflix cache is missing from this folder.');
+  const record = cacheRecord(dataDir, canonical);
+  const registry = path.dirname(record);
+  const previous = await fsp.readFile(record, 'utf8').catch((error) => {
+    if (error.code === 'ENOENT') return null;
     throw error;
   });
-  if (!folder.isDirectory()) throw new Error('Invalid Torflix cache directory.');
-  return dir;
+  if (previous !== null && !CACHE_ID.test(previous) && (inspect || !replaceMissing)) {
+    throw new Error('Invalid Torflix cache location.');
+  }
+  if (previous !== null && CACHE_ID.test(previous)) {
+    const owned = cachePath(canonical, previous);
+    const marker = volumeMarker(canonical, previous);
+    const folder = await cacheStat(owned);
+    if (folder) {
+      if (!folder.isDirectory()) throw new Error('Invalid Torflix cache directory.');
+      // Earlier builds only kept the private record. Their existing directory
+      // proves which volume is mounted, even if the parent is now read-only.
+      if (!inspect) await fsp.writeFile(marker, previous, { flag: 'wx' }).catch(() => {});
+      return owned;
+    }
+    if ((await cacheStat(marker))?.isFile() && await fsp.readFile(marker, 'utf8') === previous) {
+      if (inspect) return canonical;
+      await fsp.mkdir(owned).catch((error) => {
+        if (error.code !== 'EEXIST') throw error;
+      });
+      if (!(await fsp.lstat(owned)).isDirectory()) throw new Error('Invalid Torflix cache directory.');
+      return owned;
+    }
+    if (inspect || !replaceMissing) throw new Error('The previously registered Torflix cache is missing from this folder.');
+  } else if (inspect) {
+    return canonical;
+  }
+
+  await fsp.mkdir(registry, { recursive: true });
+  const id = randomUUID();
+  const owned = cachePath(canonical, id);
+  const marker = volumeMarker(canonical, id);
+  const temporary = record + '.' + id + '.tmp';
+  await fsp.mkdir(owned);
+  try {
+    await fsp.writeFile(marker, id, { flag: 'wx' });
+    await fsp.writeFile(temporary, id, { flag: 'wx' });
+    if (previous === null) {
+      // Publish a complete record without replacing a concurrent registration.
+      await fsp.link(temporary, record);
+      await fsp.unlink(temporary).catch(() => {});
+    } else {
+      // An explicitly chosen replacement gets a separate cache identity. Keep
+      // the previous record if the replacement cannot be saved.
+      await fsp.link(record, record + '.original').catch((error) => {
+        if (error.code !== 'EEXIST') throw error;
+      });
+      await fsp.rename(temporary, record);
+    }
+  } catch (error) {
+    await fsp.unlink(marker).catch(() => {});
+    await fsp.rmdir(owned).catch(() => {});
+    await fsp.unlink(temporary).catch(() => {});
+    if (previous === null && error.code === 'EEXIST') return managedCacheDir(dataDir, canonical);
+    throw error;
+  }
+  return owned;
 }
 
 const INFO_HASH = /^[0-9a-f]{40}$/;
 export const TORRENT_STORAGE = '.torrents';
 
 /** Only hashes recorded for the original location can import its flat files. */
-export async function legacyCacheHashes(dataDir, downloadDir, cacheDir, originalDir = downloadDir) {
-  const file = path.join(dataDir, 'legacy-cache.json');
+export async function legacyCacheHashes(dataDir, downloadDir, cacheDir, originalDir = downloadDir, resumeDir = path.join(dataDir, 'resume')) {
+  const recordDir = resumeDir === path.join(dataDir, 'resume') ? dataDir : resumeDir;
+  const file = path.join(recordDir, 'legacy-cache.json');
   let legacy;
   try {
     legacy = JSON.parse(await fsp.readFile(file, 'utf8'));
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
-    const files = await fsp.readdir(path.join(dataDir, 'resume')).catch((err) => {
+    const files = await fsp.readdir(resumeDir).catch((err) => {
       if (err.code !== 'ENOENT') throw err;
       return [];
     });
@@ -67,6 +130,7 @@ export async function legacyCacheHashes(dataDir, downloadDir, cacheDir, original
     legacy = { ...location, hashes: files.filter((name) => name.endsWith('.torrent'))
       .map((name) => name.slice(0, -8)).filter((hash) => INFO_HASH.test(hash)) };
     const tmp = file + '.' + randomUUID() + '.tmp';
+    await fsp.mkdir(recordDir, { recursive: true });
     await fsp.writeFile(tmp, JSON.stringify(legacy), { flag: 'wx' });
     await fsp.rename(tmp, file);
   }
@@ -163,6 +227,7 @@ async function sizeOf(dir, counter, excludedRootNames = [], acceptFile = null) {
           newest = Math.max(newest, st.mtimeMs);
         } catch {
           counter.complete = false;
+          return { total, newest };
         }
       } else if (acceptFile) {
         counter.complete = false;
@@ -171,6 +236,31 @@ async function sizeOf(dir, counter, excludedRootNames = [], acceptFile = null) {
     }
   }
   return { total, newest };
+}
+
+export async function verifyDownloadFolder(dataDir, directory) {
+  const issue = checkFolder(directory);
+  if (issue) throw new EngineError('storage', issue);
+  const target = await managedCacheDir(dataDir, directory, { inspect: true }).catch((err) => {
+    throw new EngineError('storage', err.message);
+  });
+  const file = path.join(target, `.torflix-write-${randomUUID()}.tmp`);
+  try {
+    const handle = await fsp.open(file, 'wx+');
+    try {
+      const marker = Buffer.from('Torflix');
+      const actual = Buffer.alloc(marker.length);
+      const { bytesWritten } = await handle.write(marker, 0, marker.length, 0);
+      const { bytesRead } = await handle.read(actual, 0, actual.length, 0);
+      if (bytesWritten !== marker.length || bytesRead !== marker.length || !actual.equals(marker)) {
+        throw new Error('The download folder did not return the test data.');
+      }
+    } finally {
+      await handle.close().finally(() => fsp.unlink(file));
+    }
+  } catch {
+    throw new EngineError('storage', 'Torflix could not verify this folder. Choose a folder that can be read and written.');
+  }
 }
 
 /** Measure a watched release only if its stored files belong to this torrent and
@@ -232,6 +322,9 @@ export class Cache {
   /** Torrent storage protected by the offline catalogue or playback queue. */
   #protectedHashes(expiringHash = null) {
     const hashes = new Set(this.offline?.items.filter((item) => !this.offline.isCachedTemporary(item)).map((item) => item.infoHash));
+    for (const item of this.offline?.otherRoots ?? []) {
+      if (!item.cacheRoot) hashes.add(item.infoHash);
+    }
     for (const item of this.library.queue.items) {
       const hash = item.infoHash ?? magnetHash(item.source, MAX_TORRENT_LINK_LENGTH);
       // Resume needs the file identity and position, not its old streaming buffer.
@@ -247,14 +340,15 @@ export class Cache {
   }
 
   /** Hash-owned directories of the managed cache with their size and age. */
-  async #entries() {
+  async #entries(directory = this.downloadDir) {
+    if (directory === this.downloadDir) await this.engine.migrateLegacyStorage();
     let list;
     try {
-      if (!(await fsp.lstat(this.downloadDir)).isDirectory()) return Object.assign([], { complete: false });
+      if (!(await fsp.lstat(directory)).isDirectory()) return Object.assign([], { complete: false });
     } catch {
       return Object.assign([], { complete: false });
     }
-    const storage = path.join(this.downloadDir, TORRENT_STORAGE);
+    const storage = path.join(directory, TORRENT_STORAGE);
     const out = [];
     const counter = { files: 0, complete: true };
     try {
@@ -266,13 +360,14 @@ export class Cache {
     }
     for (const e of list) {
       if (!INFO_HASH.test(e.name) || !e.isDirectory()) continue;
-      const { total, newest } = await sizeOf(torrentStoragePath(this.downloadDir, e.name), counter);
-      out.push({ infoHash: e.name, bytes: total, newest });
+      const location = torrentStoragePath(directory, e.name);
+      const { total, newest } = await sizeOf(location, counter);
+      out.push({ infoHash: e.name, path: location, bytes: total, newest, directory: true });
       if (counter.files >= MAX_FILES_COUNTED && !counter.complete) break;
     }
     // Flat files in this installation's cache still take space. Their ownership
     // cannot be assigned to a single torrent safely enough for automatic removal.
-    const legacy = await sizeOf(this.downloadDir, counter, [TORRENT_STORAGE, '.imports']);
+    const legacy = await sizeOf(directory, counter, [TORRENT_STORAGE, '.imports']);
     out.legacyBytes = legacy.total;
     out.complete = counter.complete;
     out.files = counter.files;
@@ -285,12 +380,16 @@ export class Cache {
       fsp.statfs(this.downloadDir).then(deviceSpace).catch(() => null),
     ]);
     const protectedHashes = this.#protectedHashes();
-    const limitGb = this.settings.settings.storage.cacheLimitGb;
     const reclaimable = entries.filter(({ infoHash }) => !protectedHashes.has(infoHash) && !this.engine.storageBusy(infoHash));
+    return this.#usage(this.downloadDir, device, entries, reclaimable);
+  }
+
+  #usage(directory, device, entries, reclaimable) {
+    const limitGb = this.settings.settings.storage.cacheLimitGb;
     return {
       device,
-      cacheDirectory: this.downloadDir,
-      lastWatchedCleanup: device ? this.offline?.lastWatchedCleanup ?? null : null,
+      cacheDirectory: directory,
+      lastWatchedCleanup: directory === this.downloadDir && device ? this.offline?.lastWatchedCleanup ?? null : null,
       otherLocationDownloads: this.offline?.otherRoots?.length ?? 0,
       bytes: entries.reduce((n, e) => n + e.bytes, entries.legacyBytes ?? 0),
       legacyBytes: entries.legacyBytes ?? 0,
@@ -313,6 +412,93 @@ export class Cache {
     const deleted = await (this.offline ? this.offline.evictCached(hash, remove) : remove());
     if (deleted && cursor && !this.engine.storageBusy(hash)) this.library.forgetPlaybackCursor(cursor);
     return deleted;
+  }
+
+  /** Files written before managed storage still belong to Android's app-specific folder. */
+  async #inactiveEntries(directory, managedDir) {
+    const entries = managedDir ? await this.#entries(managedDir) : [];
+    const counter = { files: entries.files ?? 0, complete: entries.complete ?? true };
+    const flat = await fsp.readdir(directory, { withFileTypes: true }).catch(() => {
+      counter.complete = false;
+      return [];
+    });
+    for (const entry of flat) {
+      if (entry.name.startsWith('.') || entry.name.toLowerCase().startsWith('torflix-cache-')) continue;
+      if (!entry.isFile() && !entry.isDirectory()) continue;
+      if (counter.files >= MAX_FILES_COUNTED) {
+        counter.complete = false;
+        break;
+      }
+      const location = path.join(directory, entry.name);
+      const stat = await fsp.lstat(location).catch(() => {
+        counter.complete = false;
+        return null;
+      });
+      if (entry.isDirectory() && stat?.isDirectory()) {
+        const { total } = await sizeOf(location, counter);
+        entries.push({ name: entry.name, path: location, bytes: total, directory: true });
+      } else if (entry.isFile() && stat?.isFile()) {
+        counter.files++;
+        entries.push({ name: entry.name, path: location, bytes: diskBytes(stat), directory: false });
+      }
+    }
+    entries.files = counter.files;
+    entries.complete = counter.complete;
+    return entries;
+  }
+
+  #inactiveReclaimable(entries) {
+    const hashes = this.#protectedHashes();
+    const names = new Set();
+    const nameKey = (value) => String(value ?? '').normalize('NFC').toLowerCase();
+    for (const item of this.library.queue.items) {
+      names.add(nameKey(item.torrentName));
+      names.add(nameKey(item.title));
+    }
+    for (const item of this.offline?.otherRoots ?? []) {
+      hashes.add(item.infoHash);
+      const file = storedRelativePath(item.filePath);
+      if (file) names.add(nameKey(file.split(path.sep)[0]));
+    }
+    for (const entry of this.engine.entries.values()) names.add(nameKey(entry.torrent?.name));
+    return entries.filter((entry) => entry.infoHash ? !hashes.has(entry.infoHash) : !names.has(nameKey(entry.name)));
+  }
+
+  async inactiveUsage(directory, managedDir, writable) {
+    const [entries, device] = await Promise.all([
+      this.#inactiveEntries(directory, managedDir),
+      fsp.statfs(directory).then(deviceSpace).catch(() => null),
+    ]);
+    const reclaimable = writable && entries.complete ? this.#inactiveReclaimable(entries) : [];
+    return this.#usage(directory, device, entries, reclaimable);
+  }
+
+  /** Explicit cleanup of a previously verified Android volume. */
+  async clearInactive(directory, managedDir, { verify, beforeRemoval }) {
+    const entries = await this.#inactiveEntries(directory, managedDir);
+    const candidates = entries.complete ? this.#inactiveReclaimable(entries) : [];
+    let removedBytes = 0;
+    let removedDownloads = 0;
+    if (candidates.length && await verify()) {
+      // A later resume must check any pieces this clear could remove.
+      await beforeRemoval(candidates);
+      for (const entry of candidates) {
+        if (!await verify()) break;
+        if (!this.#inactiveReclaimable([entry]).length) continue;
+        try {
+          // The hash directory's parent must still be part of the managed cache.
+          if (entry.infoHash && !(await fsp.lstat(path.dirname(entry.path))).isDirectory()) continue;
+          const stat = await fsp.lstat(entry.path);
+          if (entry.directory ? !stat.isDirectory() : !stat.isFile()) continue;
+          await fsp.rm(entry.path, { recursive: entry.directory });
+          removedBytes += entry.bytes;
+          removedDownloads++;
+        } catch {
+          // Locked, moved or disconnected.
+        }
+      }
+    }
+    return { removedBytes, removedDownloads };
   }
 
   /** Removes finished, unqueued downloads nothing has open. */

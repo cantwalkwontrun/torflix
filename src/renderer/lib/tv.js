@@ -330,6 +330,7 @@ export function startTv({ api, nav, exit, tvLayout = true }) {
   return { ensureFocus };
 }
 
+/** A vertical mouse wheel moves a horizontal shelf until it reaches the end. */
 function focus(el) {
   el.focus({ preventScroll: true });
   reveal(el);

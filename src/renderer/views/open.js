@@ -79,7 +79,7 @@ export class OpenView {
         this.onFile(file);
       },
     });
-    this.status = h('p.status-line', { 'aria-live': 'polite' });
+    this.status = h('p.status-line', { 'aria-live': 'polite', tabindex: '-1' });
     this.list = h('div');
     replace(
       this.root,

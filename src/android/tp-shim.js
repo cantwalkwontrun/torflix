@@ -68,6 +68,8 @@
     'clearCache',
     'openDownloadDir',
     'openLink',
+    'social',
+    'bridge',
     'previewFile',
   ];
 
@@ -145,6 +147,7 @@
     return () => subscribers.get(name)?.delete(callback);
   };
   api.platform = 'android-tv';
+  if (native?.checkForUpdates) api.checkForUpdates = async () => { native.checkForUpdates(); };
 
   const events = new EventSource('/events');
   events.onmessage = (e) => {

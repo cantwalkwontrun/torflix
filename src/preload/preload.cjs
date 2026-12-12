@@ -19,6 +19,9 @@ async function invoke(name, ...args) {
 
 const commands = [
   'appInfo',
+  'checkForUpdates',
+  'installUpdate',
+  'cancelUpdate',
   'rendererReady',
   'addTorrentLink',
   'addTorrentFile',
@@ -71,6 +74,8 @@ const commands = [
   'clearCache',
   'openDownloadDir',
   'openLink',
+  'social',
+  'bridge',
   'previewFile',
 ];
 

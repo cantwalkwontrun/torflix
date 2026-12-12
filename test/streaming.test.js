@@ -17,16 +17,32 @@ import { StreamServer } from '../src/main/stream-server.js';
 import { createCommands } from '../src/main/commands.js';
 import { Library } from '../src/main/library.js';
 
+test('control-only reports update player state without writing a resume checkpoint', () => {
+  const checkpoints = [];
+  const streams = new Streams({ library: { progress: (...args) => checkpoints.push(args) }, server: { status: () => null } });
+  const stream = { id: 1, infoHash: 'a'.repeat(40), fileIndex: 0, revision: 0, seeks: 0 };
+  streams.streams.set(1, stream);
+  const commands = createCommands({ streams }, {});
+  commands.reportPlayback(1, { paused: true, volume: 0.35, hasAudioTracks: true });
+  assert.equal(stream.paused, true);
+  assert.equal(stream.playerVolume, 0.35);
+  assert.equal(stream.hasAudioTracks, true);
+  assert.deepEqual(checkpoints, []);
+  commands.reportPlayback(1, { positionSecs: 20, durationSecs: 100, paused: false, volume: 2 });
+  assert.equal(stream.paused, false);
+  assert.equal(stream.playerVolume, 0.35);
+  assert.equal(checkpoints.length, 1);
+});
+
 test('watch history measures playback across seeks, speeds and sessions for each episode independently', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'torflix-watch-log-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const hash = 'c'.repeat(40);
-  const episode = { series: 'Fixture', seriesKey: 'tv:fixture:', season: 1, episode: 2 };
   const file = { infoHash: hash, fileIndex: 1, source: 'magnet:?xt=urn:btih:' + hash, title: 'Fixture.S01E02.mkv',
-    torrentName: 'Fixture Season 1', episode };
+    torrentName: 'Fixture Season 1' };
   const library = new Library(dir);
   library.opened(file);
-  library.opened({ ...file, fileIndex: 0, title: 'Fixture.S01E01.mkv', episode: { ...episode, episode: 1 } });
+  library.opened({ ...file, fileIndex: 0, title: 'Fixture.S01E01.mkv' });
   const streams = new Streams({ library, server: { status: () => null } });
   const commands = createCommands({ streams, library }, {});
   const start = (id) => streams.streams.set(id, { id, infoHash: hash, fileIndex: 1, revision: 0, seeks: 0 });
@@ -63,7 +79,7 @@ test('watch history measures playback across seeks, speeds and sessions for each
   assert.equal(restored.get(hash, 1).watchTimeSecs, 21);
   assert.equal(restored.get(hash, 1).completed, true);
   assert.ok(restored.get(hash, 1).lastPlayedAtSecs > 0);
-  assert.deepEqual([restored.get(hash, 1).episode.season, restored.get(hash, 1).episode.episode], [1, 2]);
+  assert.equal(restored.get(hash, 1).title, file.title);
   const watchedAt = restored.finishedWatchingAt(hash, 1);
   restored.opened(file);
   start(3);
@@ -81,7 +97,7 @@ test('watch history measures playback across seeks, speeds and sessions for each
   assert.equal(replay.get(hash, 0).watchTimeSecs, 0);
   assert.equal(replay.finishedWatchingAt(hash, 1), watchedAt);
   assert.equal(replay.resumePosition(hash, 1), 15);
-  replay.clear();
+  await replay.clear();
   await replay.flush();
   assert.deepEqual(new Library(dir).list(), []);
 });
@@ -178,6 +194,32 @@ test('resume data: metadata once, the piece map, forgetting, pruning', async () 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('an unclean Android restart rechecks pieces while a clean restart keeps the saved map', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'torflix-resume-retry-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const first = new ResumeStore(dir);
+  const infoHash = 'a'.repeat(40);
+  const torrent = { infoHash, torrentFile: Buffer.from('metadata'), pieces: [null], bitfield: { buffer: Buffer.from([0x80]) } };
+  await first.beginAndroidSession();
+  await first.saveMetadata(torrent);
+  await first.saveBitfield(torrent);
+
+  // The first child exited without finishing its session.
+  const stamped = path.join(dir, infoHash + '.verified');
+  fs.writeFileSync(stamped, Buffer.alloc(33, 1));
+  const restarted = new ResumeStore(dir);
+  await restarted.beginAndroidSession();
+  assert.equal(fs.existsSync(stamped), false);
+  assert.deepEqual(restarted.load(infoHash), { torrentFile: torrent.torrentFile, bitfield: null });
+  await restarted.saveBitfield(torrent);
+  await restarted.endAndroidSession();
+
+  const clean = new ResumeStore(dir);
+  await clean.beginAndroidSession();
+  assert.deepEqual(clean.load(infoHash), { torrentFile: torrent.torrentFile, bitfield: torrent.bitfield.buffer });
+  await clean.endAndroidSession();
 });
 
 /** Streams over a fake engine whose adds resolve when the test says so. */
