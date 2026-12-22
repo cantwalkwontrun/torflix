@@ -3,49 +3,111 @@
 // The download cache: how much space it uses, what can be cleared safely (finished, unqueued
 // downloads nothing has open), and the automatic limits (size cap, expiry of old downloads).
 
+import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import filenameReservedRegex from 'filename-reserved-regex';
 import { fileKind, magnetHash, MAX_TORRENT_LINK_LENGTH } from '../shared/files.js';
+import { EngineError } from './engine-error.js';
+import { checkFolder } from './settings.js';
+
+const CACHE_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const cachePath = (root, id) => path.join(root, 'Torflix-cache-' + id);
+// This marker lives beside the cache, so clearing its contents keeps the volume identity.
+const volumeMarker = (root, id) => path.join(root, '.torflix-volume-' + id);
+
+async function cacheStat(file) {
+  return fsp.lstat(file).catch((error) => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+}
+
+function cacheRecord(dataDir, canonical) {
+  const key = createHash('sha256').update(process.platform === 'win32' ? canonical.toLowerCase() : canonical).digest('hex');
+  return path.join(dataDir, 'cache-roots', key);
+}
+
+// Path-only offline entries predate volume binding. Never give those jobs to
+// a replacement mounted at the same path, even after another restart.
+export function originalCache(dataDir, cacheDir) {
+  const canonical = path.dirname(cacheDir);
+  try {
+    const id = fs.readFileSync(cacheRecord(dataDir, canonical) + '.original', 'utf8');
+    return CACHE_ID.test(id) ? cachePath(canonical, id) : null;
+  } catch (error) {
+    if (error.code === 'ENOENT') return cacheDir;
+    throw error;
+  }
+}
 
 // The selected folder may contain personal files. Only a directory created by this
 // installation and identified in its private profile belongs to the cache.
-export async function managedCacheDir(dataDir, root, { requireRegisteredCache = false, inspect = false } = {}) {
+export async function managedCacheDir(dataDir, root, { inspect = false, replaceMissing = false } = {}) {
   const canonical = await fsp.realpath(root);
-  const key = createHash('sha256').update(process.platform === 'win32' ? canonical.toLowerCase() : canonical).digest('hex');
-  const registry = path.join(dataDir, 'cache-roots');
-  const record = path.join(registry, key);
-  let id;
-  try {
-    id = await fsp.readFile(record, 'utf8');
-  } catch (err) {
-    if (err.code !== 'ENOENT') throw err;
-    // A first-time destination has no registered cache yet. Check its parent without
-    // allocating a directory or a profile record until the destination is chosen.
-    if (inspect) return canonical;
-    await fsp.mkdir(registry, { recursive: true });
-    id = randomUUID();
-    await fsp.mkdir(path.join(canonical, 'Torflix-cache-' + id));
-    try {
-      await fsp.writeFile(record, id, { flag: 'wx' });
-    } catch (err) {
-      if (err.code !== 'EEXIST') throw err;
-      await fsp.rmdir(path.join(canonical, 'Torflix-cache-' + id));
-      return managedCacheDir(dataDir, canonical, { requireRegisteredCache });
-    }
-  }
-  if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) throw new Error('Invalid Torflix cache location.');
-  const dir = path.join(canonical, 'Torflix-cache-' + id);
-  // A mount path or drive letter can now belong to a different disk.
-  // New registrations created their cache before writing the profile record above.
-  if (!requireRegisteredCache && !inspect) await fsp.mkdir(dir, { recursive: true });
-  const folder = await fsp.lstat(dir).catch((error) => {
-    if ((requireRegisteredCache || inspect) && error.code === 'ENOENT') throw new Error('The previously registered Torflix cache is missing from this folder.');
+  const record = cacheRecord(dataDir, canonical);
+  const registry = path.dirname(record);
+  const previous = await fsp.readFile(record, 'utf8').catch((error) => {
+    if (error.code === 'ENOENT') return null;
     throw error;
   });
-  if (!folder.isDirectory()) throw new Error('Invalid Torflix cache directory.');
-  return dir;
+  if (previous !== null && !CACHE_ID.test(previous) && (inspect || !replaceMissing)) {
+    throw new Error('Invalid Torflix cache location.');
+  }
+  if (previous !== null && CACHE_ID.test(previous)) {
+    const owned = cachePath(canonical, previous);
+    const marker = volumeMarker(canonical, previous);
+    const folder = await cacheStat(owned);
+    if (folder) {
+      if (!folder.isDirectory()) throw new Error('Invalid Torflix cache directory.');
+      // Earlier builds only kept the private record. Their existing directory
+      // proves which volume is mounted, even if the parent is now read-only.
+      if (!inspect) await fsp.writeFile(marker, previous, { flag: 'wx' }).catch(() => {});
+      return owned;
+    }
+    if ((await cacheStat(marker))?.isFile() && await fsp.readFile(marker, 'utf8') === previous) {
+      if (inspect) return canonical;
+      await fsp.mkdir(owned).catch((error) => {
+        if (error.code !== 'EEXIST') throw error;
+      });
+      if (!(await fsp.lstat(owned)).isDirectory()) throw new Error('Invalid Torflix cache directory.');
+      return owned;
+    }
+    if (inspect || !replaceMissing) throw new Error('The previously registered Torflix cache is missing from this folder.');
+  } else if (inspect) {
+    return canonical;
+  }
+
+  await fsp.mkdir(registry, { recursive: true });
+  const id = randomUUID();
+  const owned = cachePath(canonical, id);
+  const marker = volumeMarker(canonical, id);
+  const temporary = record + '.' + id + '.tmp';
+  await fsp.mkdir(owned);
+  try {
+    await fsp.writeFile(marker, id, { flag: 'wx' });
+    await fsp.writeFile(temporary, id, { flag: 'wx' });
+    if (previous === null) {
+      // Publish a complete record without replacing a concurrent registration.
+      await fsp.link(temporary, record);
+      await fsp.unlink(temporary).catch(() => {});
+    } else {
+      // An explicitly chosen replacement gets a separate cache identity. Keep
+      // the previous record if the replacement cannot be saved.
+      await fsp.link(record, record + '.original').catch((error) => {
+        if (error.code !== 'EEXIST') throw error;
+      });
+      await fsp.rename(temporary, record);
+    }
+  } catch (error) {
+    await fsp.unlink(marker).catch(() => {});
+    await fsp.rmdir(owned).catch(() => {});
+    await fsp.unlink(temporary).catch(() => {});
+    if (previous === null && error.code === 'EEXIST') return managedCacheDir(dataDir, canonical);
+    throw error;
+  }
+  return owned;
 }
 
 const INFO_HASH = /^[0-9a-f]{40}$/;
@@ -163,6 +225,7 @@ async function sizeOf(dir, counter, excludedRootNames = [], acceptFile = null) {
           newest = Math.max(newest, st.mtimeMs);
         } catch {
           counter.complete = false;
+          return { total, newest };
         }
       } else if (acceptFile) {
         counter.complete = false;
@@ -171,6 +234,31 @@ async function sizeOf(dir, counter, excludedRootNames = [], acceptFile = null) {
     }
   }
   return { total, newest };
+}
+
+export async function verifyDownloadFolder(dataDir, directory) {
+  const issue = checkFolder(directory);
+  if (issue) throw new EngineError('storage', issue);
+  const target = await managedCacheDir(dataDir, directory, { inspect: true }).catch((err) => {
+    throw new EngineError('storage', err.message);
+  });
+  const file = path.join(target, `.torflix-write-${randomUUID()}.tmp`);
+  try {
+    const handle = await fsp.open(file, 'wx+');
+    try {
+      const marker = Buffer.from('Torflix');
+      const actual = Buffer.alloc(marker.length);
+      const { bytesWritten } = await handle.write(marker, 0, marker.length, 0);
+      const { bytesRead } = await handle.read(actual, 0, actual.length, 0);
+      if (bytesWritten !== marker.length || bytesRead !== marker.length || !actual.equals(marker)) {
+        throw new Error('The download folder did not return the test data.');
+      }
+    } finally {
+      await handle.close().finally(() => fsp.unlink(file));
+    }
+  } catch {
+    throw new EngineError('storage', 'Torflix could not verify this folder. Choose a folder that can be read and written.');
+  }
 }
 
 /** Measure a watched release only if its stored files belong to this torrent and
@@ -232,6 +320,9 @@ export class Cache {
   /** Torrent storage protected by the offline catalogue or playback queue. */
   #protectedHashes(expiringHash = null) {
     const hashes = new Set(this.offline?.items.filter((item) => !this.offline.isCachedTemporary(item)).map((item) => item.infoHash));
+    for (const item of this.offline?.otherRoots ?? []) {
+      if (!item.cacheRoot) hashes.add(item.infoHash);
+    }
     for (const item of this.library.queue.items) {
       const hash = item.infoHash ?? magnetHash(item.source, MAX_TORRENT_LINK_LENGTH);
       // Resume needs the file identity and position, not its old streaming buffer.
@@ -248,6 +339,7 @@ export class Cache {
 
   /** Hash-owned directories of the managed cache with their size and age. */
   async #entries() {
+    await this.engine.migrateLegacyStorage();
     let list;
     try {
       if (!(await fsp.lstat(this.downloadDir)).isDirectory()) return Object.assign([], { complete: false });

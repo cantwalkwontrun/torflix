@@ -29,6 +29,8 @@ export class JsonStore {
       const text = fs.readFileSync(this.file, 'utf8');
       const value = JSON.parse(text);
       if (value === null || typeof value !== 'object') throw new Error('not an object');
+      /** Whether the last load read a saved file (not the defaults). */
+      this.loadedFromFile = true;
       return value;
     } catch (err) {
       if (err.code !== 'ENOENT') {
@@ -38,7 +40,7 @@ export class JsonStore {
     }
   }
 
-  // User-confirmed settings and queue edits must reach disk before success is reported.
+  // A confirmed history removal must reach disk before success is reported.
   saveSync(value) {
     fs.mkdirSync(path.dirname(this.file), { recursive: true });
     const tmp = this.file + '.' + process.pid + '.sync.tmp';
@@ -72,9 +74,11 @@ export class JsonStore {
       } finally {
         await fsp.rm(tmp, { force: true }).catch(() => {});
       }
+      return true;
     });
     this.#chain = write.catch((err) => {
       console.error(`[store] could not save ${this.file}: ${err.message}`);
+      return false;
     });
     return strict ? write : this.#chain;
   }

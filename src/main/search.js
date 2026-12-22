@@ -7,8 +7,8 @@
 // are asked gently.
 
 import { EventEmitter } from 'node:events';
-import { setTimeout as delay } from 'node:timers/promises';
 import { kindOfCategoryIds, parseQuality, rank, reason, watchScore } from '../shared/quality.js';
+import { matchesAudioLanguage, releaseAudioLanguages } from '../shared/languages.js';
 import { userAgent as torflixUserAgent } from '../shared/meta/util.js';
 import { magnetHash, SOURCES } from './indexers.js';
 
@@ -17,6 +17,19 @@ const CACHE_TTL_MS = 10 * 60 * 1000;
 const MAX_QUERY_LENGTH = 200;
 /** Least time between the starts of two requests to one host. */
 const HOST_GAP_MS = 350;
+
+/** Wait for an index's next turn, or release it as soon as the search is cancelled. */
+function delay(ms, signal) {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener('abort', done, { once: true });
+  });
+}
 
 /** A search that failed as a whole: its message is already what the window shows. */
 export class SearchError extends Error {}
@@ -62,6 +75,7 @@ function candidate(raw, indexerName) {
   const seeders = suspicious ? null : numOrNull(raw.seeders);
   return {
     title,
+    audioLanguages: releaseAudioLanguages(title),
     sizeBytes: numOrNull(raw.size),
     seeders,
     peers: numOrNull(raw.peers),
@@ -83,14 +97,16 @@ function candidate(raw, indexerName) {
 }
 
 class Search extends EventEmitter {
-  constructor({ id, query, categories, hideAdult, limit, audioConverts = false }) {
+  constructor({ id, query, categories, hideAdult, limit, audioConverts = false, browser = false }) {
     super();
     this.id = id;
     this.query = query;
     this.categories = categories;
     this.hideAdult = hideAdult;
     this.limit = limit;
+    this.audioLanguage = '';
     this.audioConverts = audioConverts;
+    this.browser = browser;
     this.controller = new AbortController();
     /** @type {Map<string, any>} merged by key */
     this.found = new Map();
@@ -120,6 +136,7 @@ class Search extends EventEmitter {
         continue;
       }
       for (const name of c.indexers) if (!prev.indexers.includes(name)) prev.indexers.push(name);
+      for (const language of c.audioLanguages) if (!prev.audioLanguages.includes(language)) prev.audioLanguages.push(language);
       if ((c.seeders ?? -1) > (prev.seeders ?? -1)) {
         prev.seeders = c.seeders;
         prev.peers = c.peers;
@@ -135,9 +152,14 @@ class Search extends EventEmitter {
   }
 
   /** The response as the UI sees it: ranked, with reasons and a best pick. */
-  response() {
-    const results = [...this.found.values()].map((c) => {
-      const quality = parseQuality(c.title, c.category, c.sizeBytes, kindOfCategoryIds(c.categoryIds), { audioConverts: this.audioConverts });
+  response(audioLanguage = '') {
+    let excludedAudioLanguage = 0;
+    const results = [...this.found.values()].flatMap((c) => {
+      const quality = parseQuality(c.title, c.category, c.sizeBytes, kindOfCategoryIds(c.categoryIds), { audioConverts: this.audioConverts, browser: this.browser });
+      if (c.audioLanguages.length > 0 && quality.kind !== 'audio' && !matchesAudioLanguage({ ...c, quality }, audioLanguage)) {
+        excludedAudioLanguage++;
+        return [];
+      }
       const r = {
         title: c.title,
         sizeBytes: c.sizeBytes,
@@ -160,16 +182,16 @@ class Search extends EventEmitter {
         bestPick: false,
         watchScore: watchScore(c.seeders, c.peers, quality),
       };
-      return r;
+      return [r];
     });
     const ranked = rank(results, this.query).slice(0, this.limit);
     for (const r of ranked) delete r.watchScore;
-    return { results: ranked, indexers: [...this.indexers], excludedAdult: this.excludedAdult };
+    return { results: ranked, indexers: [...this.indexers], excludedAdult: this.excludedAdult, excludedAudioLanguage };
   }
 
-  progress() {
+  progress(audioLanguage = this.audioLanguage) {
     return {
-      response: this.response(),
+      response: this.response(audioLanguage),
       completed: this.completed,
       total: Math.max(this.total, this.completed),
       done: this.done,
@@ -220,7 +242,9 @@ export class SearchService {
   constructor({ settings, version = '0', platform = null, sources = SOURCES, fetchImpl = globalThis.fetch } = {}) {
     this.settings = settings;
     this.userAgent = torflixUserAgent(version, platform);
-    this.sources = sources;
+    // The web app's metadata proxy serves its two existing indexes.
+    this.browser = platform === 'web';
+    this.sources = this.browser ? sources.filter(({ option }) => !option) : sources;
     this.fetchImpl = fetchImpl;
     this.current = null;
     /** @type {Map<string, {at:number, search:Search}>} */
@@ -259,13 +283,16 @@ export class SearchService {
     this.#evict();
     const hit = this.cache.get(cacheKey);
     const id = nextSearchId++;
+    const audioLanguage = s.audioLanguage ?? '';
     if (hit) {
       const search = hit.search;
-      queueMicrotask(() => this.sink?.(id, { ...search.progress(), cached: true }));
+      // Cache the merged listings, then apply the preference of this new search.
+      queueMicrotask(() => this.sink?.(id, { ...search.progress(audioLanguage), cached: true }));
       return id;
     }
-    const search = new Search({ id, query: text, categories: cats, hideAdult: s.hideAdult, limit, audioConverts: this.audioConverts });
+    const search = new Search({ id, query: text, categories: cats, hideAdult: s.hideAdult, limit, audioConverts: this.audioConverts, browser: this.browser });
     search.on('progress', (p) => this.sink?.(id, p));
+    search.audioLanguage = audioLanguage;
     search.on('done', () => {
       if (search.cacheable) this.cache.set(cacheKey, { at: Date.now(), search });
     });
@@ -295,7 +322,7 @@ export class SearchService {
     if (hit) return Promise.resolve(hit.search.response());
     // A cancellable Browse request must not cancel an independent title-page lookup.
     if (!signal && this.quickPending.has(cacheKey)) return this.quickPending.get(cacheKey);
-    const search = new Search({ id: 0, query: text, categories: cats, hideAdult: s.hideAdult, limit, audioConverts: this.audioConverts });
+    const search = new Search({ id: 0, query: text, categories: cats, hideAdult: s.hideAdult, limit, audioConverts: this.audioConverts, browser: this.browser });
     const abort = () => search.cancel();
     signal?.addEventListener('abort', abort, { once: true });
     const p = (async () => {
@@ -321,7 +348,7 @@ export class SearchService {
     const turn = (this.turns.get(host) ?? Promise.resolve()).then(async () => {
       if (signal.aborted) return;
       const wait = gapMs - (Date.now() - (this.lastRequest.get(host) ?? 0));
-      if (wait > 0) await delay(wait, undefined, { signal }).catch(() => {});
+      if (wait > 0) await delay(wait, signal);
       if (!signal.aborted) this.lastRequest.set(host, Date.now());
     });
     this.turns.set(host, turn);
@@ -335,7 +362,9 @@ export class SearchService {
    * Asks every source at once; each one's results are merged as it answers. Finishes the search
    * when all have answered or failed: with no error if any answered, else with what went wrong.
    */
-  async #run(search, sources) {
+  async #run(search, enabled) {
+    // A skipped category must not count as an index answering with zero results.
+    const sources = enabled.filter((source) => !source.supportsSearch || source.supportsSearch(search));
     search.total = sources.length;
     search.notify();
     const errors = [];
@@ -369,7 +398,7 @@ export class SearchService {
     );
     if (search.done) return;
     const answered = search.indexers.some((i) => i.error === null);
-    search.finish((answered && errors.length === 0) || search.found.size > 0 ? null : errors[0] ?? 'No index answered.');
+    search.finish(answered || search.found.size > 0 ? null : errors[0] ?? 'No index answered.');
   }
 }
 
