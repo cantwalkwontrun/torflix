@@ -26,11 +26,13 @@ const BIG_SKIP_SECS = 10;
 const rateLabel = (r) => `${r}×`;
 
 export class Player {
-  constructor(stage, { api, settings, onEnded, onNext, onPrev, onError, nextItem, onNoData = null, onTop = null, onUnplayable = null }) {
+  constructor(stage, { api, settings, onEnded, onNext, onPrev, onError, nextItem, onNoData = null, onTop = null, onSwitchCopy = null, onUndoCopy = null, onUnplayable = null }) {
     /** The file is one this player cannot decode; true when the app plays another copy instead. */
     this.onUnplayable = onUnplayable;
     /** Adds the app's own buttons to the bar over the video (`(bar, info) => void`). */
     this.onTop = onTop;
+    this.onSwitchCopy = onSwitchCopy;
+    this.onUndoCopy = onUndoCopy;
     this.stage = stage;
     this.api = api;
     this.settings = settings;
@@ -41,7 +43,8 @@ export class Player {
     this.nextItem = nextItem;
     /** Called once per stream that sends nothing before its first frame (another copy may). */
     this.onNoData = onNoData;
-    /** Bytes the torrent had received when this stream opened, and whether onNoData ran. */
+    /** Only measure the selected file. A season pack can be receiving unrelated pieces. */
+    this.lastPosition = null;
     this.receivedAtLoad = null;
     this.noDataReported = false;
     this.info = null;
@@ -261,6 +264,7 @@ export class Player {
     this.loadedAt = performance.now();
     this.firstFrameMs = null;
     this.lastSeekMs = null;
+    this.lastPosition = null;
     this.receivedAtLoad = null;
     this.noDataReported = false;
     this.duration = 0;
@@ -280,6 +284,10 @@ export class Player {
       replace(this.nowPlaying, h('div.disc', null, h('div.art', null, icon(ICONS.music, { size: 48 })), h('h2', null, info.fileName), h('p', null, info.torrentName)));
     }
     replace(this.top, h('span.title', { title: info.fileName }, info.fileName), info.torrentName && info.torrentName !== info.fileName ? h('span.torrent-name', null, '· ', info.torrentName) : null, h('span.spacer'));
+    if (info.kind === 'video' && this.onSwitchCopy) {
+      this.top.append(h('button.btn.secondary.small', { type: 'button', onclick: () => this.onSwitchCopy(info) },
+        info.offlineOnly ? 'Stream another copy' : 'Switch copy'));
+    }
     this.onTop?.(this.top, info);
     this.statsTimer = setInterval(() => this.pollStats(), STATS_MS);
     this.pollStats();
@@ -638,7 +646,7 @@ export class Player {
       }
     }
     // A file this player cannot decode: the app may know a copy it can.
-    if ((code === 4 || code === 3) && this.onUnplayable?.(info) === true) return;
+    if ((code === 4 || code === 3) && this.onUnplayable?.(info)) return;
     const msg =
       code === 4
         ? 'The built-in player cannot play this file: its container or codec is not supported. Try a release marked “plays in built-in player” (MP4 or WebM with H.264/VP9/AV1 and AAC/Opus audio).'
@@ -677,10 +685,23 @@ export class Player {
 
   /** Tells the app when this copy has sent nothing since it opened (no frame, almost no bytes). */
   checkNoData(s) {
-    if (this.viewHidden || this.noDataReported || this.firstFrameSeen || !this.onNoData) return;
-    this.receivedAtLoad ??= s.receivedBytes ?? 0;
-    const receivedBytes = (s.receivedBytes ?? 0) - this.receivedAtLoad;
-    if (!sendsNothing({ elapsedMs: performance.now() - this.loadedAt, firstFrame: this.firstFrameSeen, receivedBytes })) return;
+    if (this.noDataReported || !this.onNoData || this.info?.offlineOnly) return;
+    const v = this.video;
+    const now = performance.now();
+    this.receivedAtLoad ??= s.fileDownloaded ?? 0;
+    if (this.viewHidden || v.paused || v.seeking || v.ended || this.lastPosition !== v.currentTime) {
+      this.lastPosition = v.currentTime;
+      this.lastMovement = now;
+      return;
+    }
+    if (this.firstFrameSeen) {
+      if (now - this.lastMovement < 15_000 || v.readyState >= 3) return;
+      this.noDataReported = true;
+      this.onNoData(this.info, { stalled: true });
+      return;
+    }
+    const receivedBytes = (s.fileDownloaded ?? 0) - this.receivedAtLoad;
+    if (!sendsNothing({ elapsedMs: now - this.lastMovement, firstFrame: this.firstFrameSeen, receivedBytes })) return;
     this.noDataReported = true;
     this.onNoData(this.info, { peers: s.peersLive ?? 0, receivedBytes });
   }

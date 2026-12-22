@@ -28,6 +28,9 @@ import { fileURLToPath } from 'node:url';
 import { createCore } from '../main/core.js';
 import { createCommands, invokeCommand } from '../main/commands.js';
 import { toWire, fromWire, hasToken } from './bridge.js';
+import { AUDIO_LANGUAGE_CHOICES } from '../shared/languages.js';
+import { INDEX_PROVIDERS } from '../shared/index-providers.js';
+import { tvCopies } from './tv-copies.js';
 import { createImages } from './images.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -109,6 +112,8 @@ async function main() {
     openPath: async () => false,
     openExternal: async () => {},
   });
+  commands.tvSearchOptions = () => ({ languages: AUDIO_LANGUAGE_CHOICES, providers: INDEX_PROVIDERS });
+  commands.tvCopies = (request) => tvCopies(ctx, request);
 
   let port = 0;
   const server = http.createServer((req, res) => {
