@@ -79,7 +79,7 @@ export class OpenView {
         this.onFile(file);
       },
     });
-    this.status = h('p.status-line', { 'aria-live': 'polite' });
+    this.status = h('p.status-line', { 'aria-live': 'polite', tabindex: '-1' });
     this.list = h('div');
     replace(
       this.root,
@@ -89,7 +89,7 @@ export class OpenView {
         h('h2#open-heading', { tabindex: '-1' }, 'Open a torrent'),
         form,
         h(
-          'div.open-file.desktop-only',
+          'div.open-file',
           null,
           h('button.btn.secondary', { type: 'button', onclick: () => fileInput.click() }, 'Choose a .torrent file…'),
           h('span.hint', null, 'or drop one anywhere on this window'),

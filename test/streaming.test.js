@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 import test from 'node:test';
+import { tvCopies } from '../src/android/tv-copies.js';
+import { parseQuality } from '../src/shared/quality.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -17,16 +19,32 @@ import { StreamServer } from '../src/main/stream-server.js';
 import { createCommands } from '../src/main/commands.js';
 import { Library } from '../src/main/library.js';
 
+test('control-only reports update player state without writing a resume checkpoint', () => {
+  const checkpoints = [];
+  const streams = new Streams({ library: { progress: (...args) => checkpoints.push(args) }, server: { status: () => null } });
+  const stream = { id: 1, infoHash: 'a'.repeat(40), fileIndex: 0, revision: 0, seeks: 0 };
+  streams.streams.set(1, stream);
+  const commands = createCommands({ streams }, {});
+  commands.reportPlayback(1, { paused: true, volume: 0.35, hasAudioTracks: true });
+  assert.equal(stream.paused, true);
+  assert.equal(stream.playerVolume, 0.35);
+  assert.equal(stream.hasAudioTracks, true);
+  assert.deepEqual(checkpoints, []);
+  commands.reportPlayback(1, { positionSecs: 20, durationSecs: 100, paused: false, volume: 2 });
+  assert.equal(stream.paused, false);
+  assert.equal(stream.playerVolume, 0.35);
+  assert.equal(checkpoints.length, 1);
+});
+
 test('watch history measures playback across seeks, speeds and sessions for each episode independently', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'torflix-watch-log-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const hash = 'c'.repeat(40);
-  const episode = { series: 'Fixture', seriesKey: 'tv:fixture:', season: 1, episode: 2 };
   const file = { infoHash: hash, fileIndex: 1, source: 'magnet:?xt=urn:btih:' + hash, title: 'Fixture.S01E02.mkv',
-    torrentName: 'Fixture Season 1', episode };
+    torrentName: 'Fixture Season 1' };
   const library = new Library(dir);
   library.opened(file);
-  library.opened({ ...file, fileIndex: 0, title: 'Fixture.S01E01.mkv', episode: { ...episode, episode: 1 } });
+  library.opened({ ...file, fileIndex: 0, title: 'Fixture.S01E01.mkv' });
   const streams = new Streams({ library, server: { status: () => null } });
   const commands = createCommands({ streams, library }, {});
   const start = (id) => streams.streams.set(id, { id, infoHash: hash, fileIndex: 1, revision: 0, seeks: 0 });
@@ -63,7 +81,7 @@ test('watch history measures playback across seeks, speeds and sessions for each
   assert.equal(restored.get(hash, 1).watchTimeSecs, 21);
   assert.equal(restored.get(hash, 1).completed, true);
   assert.ok(restored.get(hash, 1).lastPlayedAtSecs > 0);
-  assert.deepEqual([restored.get(hash, 1).episode.season, restored.get(hash, 1).episode.episode], [1, 2]);
+  assert.equal(restored.get(hash, 1).title, file.title);
   const watchedAt = restored.finishedWatchingAt(hash, 1);
   restored.opened(file);
   start(3);
@@ -81,7 +99,7 @@ test('watch history measures playback across seeks, speeds and sessions for each
   assert.equal(replay.get(hash, 0).watchTimeSecs, 0);
   assert.equal(replay.finishedWatchingAt(hash, 1), watchedAt);
   assert.equal(replay.resumePosition(hash, 1), 15);
-  replay.clear();
+  await replay.clear();
   await replay.flush();
   assert.deepEqual(new Library(dir).list(), []);
 });
@@ -180,8 +198,34 @@ test('resume data: metadata once, the piece map, forgetting, pruning', async () 
   }
 });
 
+test('an unclean Android restart rechecks pieces while a clean restart keeps the saved map', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'torflix-resume-retry-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const first = new ResumeStore(dir);
+  const infoHash = 'a'.repeat(40);
+  const torrent = { infoHash, torrentFile: Buffer.from('metadata'), pieces: [null], bitfield: { buffer: Buffer.from([0x80]) } };
+  await first.beginAndroidSession();
+  await first.saveMetadata(torrent);
+  await first.saveBitfield(torrent);
+
+  // The first child exited without finishing its session.
+  const stamped = path.join(dir, infoHash + '.verified');
+  fs.writeFileSync(stamped, Buffer.alloc(33, 1));
+  const restarted = new ResumeStore(dir);
+  await restarted.beginAndroidSession();
+  assert.equal(fs.existsSync(stamped), false);
+  assert.deepEqual(restarted.load(infoHash), { torrentFile: torrent.torrentFile, bitfield: null });
+  await restarted.saveBitfield(torrent);
+  await restarted.endAndroidSession();
+
+  const clean = new ResumeStore(dir);
+  await clean.beginAndroidSession();
+  assert.deepEqual(clean.load(infoHash), { torrentFile: torrent.torrentFile, bitfield: torrent.bitfield.buffer });
+  await clean.endAndroidSession();
+});
+
 /** Streams over a fake engine whose adds resolve when the test says so. */
-function fakeStreams({ path = 'Film.mkv' } = {}) {
+function fakeStreams({ path = 'Film.mkv', paths = [path] } = {}) {
   const pending = new Map();
   const entries = new Map();
   const entryFor = (hash) => {
@@ -195,7 +239,7 @@ function fakeStreams({ path = 'Film.mkv' } = {}) {
   const engine = {
     debug: false,
     add: (_source, { infoHash }) => new Promise((resolve) => pending.set(infoHash, () => resolve(entryFor(infoHash)))),
-    files: () => [{ index: 0, path, length: 1e9, kind: 'video' }],
+    files: () => paths.map((path, index) => ({ index, path, length: 1e9, kind: 'video' })),
     file: (entry) => entry.file,
     magnetOf: (entry) => `magnet:?xt=urn:btih:${entry.infoHash}`,
   };
@@ -364,4 +408,38 @@ test('an open-ended reader at its first missing piece holds competing downloads 
   const internal = await fetch(server.internalUrl(1), { headers: { Range: 'bytes=77-79', Connection: 'close' } });
   assert.equal((await internal.arrayBuffer()).byteLength, 3);
   assert.equal(streams.stats(1).positionBytes, 1);
+});
+
+test('a replacement must contain the right episode before the current stream closes', async () => {
+  const { streams, resolve } = fakeStreams({ path: 'Fixture.S01E09.mkv' });
+  const playing = streams.start({ source: 'magnet:?a', infoHash: 'a' });
+  resolve('a');
+  const before = await playing;
+  for (const options of [{ pick: { season: 1, episode: 3 } }, { expectedEpisode: { season: 1, episode: 3 } }]) {
+    const opening = streams.start({ source: 'magnet:?b', infoHash: 'b', replacing: true, ...options });
+    assert.equal(streams.active().id, before.streamId);
+    resolve('b');
+    await assert.rejects(opening, (err) => err.kind === 'noEpisode');
+    assert.equal(streams.active().id, before.streamId);
+  }
+  const next = streams.start({ source: 'magnet:?c', infoHash: 'c', replacing: true, pick: { season: 1, episode: 9 }, positionSecs: 840 });
+  resolve('c');
+  assert.equal((await next).resumePositionSecs, 840);
+});
+
+test('a TV single-episode replacement accepts one untagged video but rejects ambiguous or wrong episodes', async () => {
+  const title = 'Fixture.S01E03.480p.x264';
+  const infoHash = 'b'.repeat(40);
+  const candidate = { title, infoHash, link: 'magnet:?xt=urn:btih:' + infoHash, seeders: 20, peers: 0,
+    sizeBytes: 4e9, quality: parseQuality(title, 'Movies', 4e9, null, { audioConverts: true }) };
+  const [replacement] = await tvCopies({ settings: { settings: { search: {} } } }, {
+    name: 'Fixture.S01E03.720p.x264', tried: [], candidates: [candidate],
+  });
+  for (const paths of [['video.mkv'], ['video.mkv', 'other.mkv'], ['Fixture.S01E09.mkv']]) {
+    const { streams, resolve } = fakeStreams({ path: paths[0], paths });
+    const opening = streams.start({ ...replacement, positionSecs: 840 });
+    resolve(infoHash);
+    if (paths.length === 1 && paths[0] === 'video.mkv') assert.equal((await opening).resumePositionSecs, 840);
+    else await assert.rejects(opening, (err) => err.kind === 'noEpisode');
+  }
 });

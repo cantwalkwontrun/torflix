@@ -59,6 +59,8 @@ export function cardMeta(info) {
     poster: info.poster ?? null,
     image: info.image ?? null,
     backdrop: info.backdrop ?? null,
+    backdropWidth: info.backdropWidth ?? null,
+    backdropHD: info.backdropHD ?? null,
     imdbId: info.imdbId ?? info.ids?.imdb ?? null,
     rating: info.rating ?? null,
     genres: info.genres ?? [],
@@ -411,7 +413,7 @@ export class Browse extends EventEmitter {
     const results = await Promise.all(
       queries().map(async (spec) => {
         try {
-          const response = await this.search.quick(spec.q, { categories: spec.categories, signal });
+          const response = await this.search.quick(spec.q, { categories: spec.categories, signal, audioLanguage });
           return { spec, hits: response.results };
         } catch (err) {
           error ??= describeError(err);

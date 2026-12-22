@@ -73,6 +73,28 @@ test('a series comes from TVmaze by exact name, with seasons, cast and a backdro
   assert.equal(s.credits[0].name, 'TVmaze');
 });
 
+test('a TVmaze series carries its sharpest landscape original and IMDb ID to Browse', () => {
+  const image = (width, height, type = 'background', main = false) => ({
+    type, main, resolutions: { original: { url: 'https://static.tvmaze.com/' + width + '.jpg', width, height } },
+  });
+  const info = showInfo({ id: 194, name: 'Fixture', externals: { imdb: 'tt1234567' },
+    _embedded: { images: [image(600, 338, 'background', true), image(7680, 4320), image(8000, 4500), image(7600, 9000, 'poster')] },
+  });
+  const meta = cardMeta(info);
+  assert.equal(meta.backdrop, 'https://static.tvmaze.com/7680.jpg');
+  assert.equal(meta.backdropWidth, 7680);
+  assert.equal(meta.imdbId, 'tt1234567');
+});
+
+test('TVmaze keeps the sharpest bounded landscape for low-memory devices without an IMDb ID', () => {
+  const images = [1280, 3840, 1920, 2560].map(width => ({
+    type: 'background', resolutions: { original: { width, height: width * 9 / 16, url: 'https://static.tvmaze.com/' + width + '.jpg' } },
+  }));
+  const info = showInfo({ id: 194, name: 'Fixture', _embedded: { images } });
+  assert.equal(info.backdrop, 'https://static.tvmaze.com/3840.jpg');
+  assert.equal(cardMeta(info).backdropHD, 'https://static.tvmaze.com/1920.jpg');
+});
+
 test('namesakes are told apart by the country a release names, or its year', async () => {
   assert.equal((await resolveShow(get, { title: 'the office us' })).year, 2005);
   assert.equal((await resolveShow(get, { title: 'the office', year: 2001 })).year, 2001);

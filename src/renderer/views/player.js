@@ -4,10 +4,6 @@
 // a seek bar that shows what is downloaded, subtitles from the torrent or a file, a debug
 // overlay with a live piece map, the "Up next" countdown, and the resume prompt. Honest
 // status instead of an endless spinner: peers, rate, and seconds buffered ahead.
-//
-// On Android TV the video plays in the TV's own player instead (`native`, the app's
-// `tpNative`), which decodes what the built-in one cannot and reports the position itself; this
-// view then keeps the status and a button to go back to the video.
 
 import { h, icon, ICONS, replace, clear } from '../lib/dom.js';
 import { ChoiceField, choosingWithin, closeChoiceMenu } from '../lib/choice-menu.js';
@@ -15,6 +11,7 @@ import { formatRate, formatPercent, formatTime, formatEta, formatMillis, formatB
 import { Ewma, bufferHealth, bufferedSeconds, etaSeconds, loadingMessage, Countdown } from '../lib/stats.js';
 import { subtitleOptions, subtitleGroups, subtitleStyle, initialSubtitle, toggledSubtitle, rememberSubtitle, rememberedSubtitle, addCues, checkSubtitleFile, SUBTITLE_ACCEPT, SUBTITLE_STYLE_CHOICES } from '../lib/subtitles.js';
 import { AudioSync } from '../lib/audio-sync.js';
+import { rememberPlayback } from '../lib/recent-playback.js';
 import { sendsNothing } from '../../shared/copies.js';
 
 /** Seconds of playback after which a video with no decoded audio gets a hint. */
@@ -26,24 +23,17 @@ const REPORT_MS = 5000;
 const HIDE_CONTROLS_MS = 2600;
 const SKIP_SECS = 5;
 const BIG_SKIP_SECS = 10;
-/** Subtitle files handed to the TV's player with a video. */
-const MAX_NATIVE_SUBTITLES = 32;
 
 const rateLabel = (r) => `${r}×`;
 
 export class Player {
-  constructor(stage, { api, settings, onEnded, onNext, onPrev, onError, nextItem, onNoData = null, native = null, onLeave = null }) {
-    /** The TV's own player (Android TV), or null for the `<video>` here. */
-    this.native = native;
-    /** Called when the viewer leaves the TV's player before the end. */
-    this.onLeave = onLeave;
-    this.nativeOpen = false;
-    this.nativePlayId = null;
-    this.pendingPlayId = null;
-    this.nextResumeId = -1;
-    this.nativeEnded = false;
-    this.nativePosition = 0;
-    this.nativeCenter = null;
+  constructor(stage, { api, settings, onEnded, onNext, onPrev, onError, nextItem, onNoData = null, onTop = null, onSwitchCopy = null, onUndoCopy = null, onUnplayable = null }) {
+    /** The file is one this player cannot decode; true when the app plays another copy instead. */
+    this.onUnplayable = onUnplayable;
+    /** Adds the app's own buttons to the bar over the video (`(bar, info) => void`). */
+    this.onTop = onTop;
+    this.onSwitchCopy = onSwitchCopy;
+    this.onUndoCopy = onUndoCopy;
     this.stage = stage;
     this.api = api;
     this.settings = settings;
@@ -54,7 +44,8 @@ export class Player {
     this.nextItem = nextItem;
     /** Called once per stream that sends nothing before its first frame (another copy may). */
     this.onNoData = onNoData;
-    /** Bytes the torrent had received when this stream opened, and whether onNoData ran. */
+    /** Only measure the selected file. A season pack can be receiving unrelated pieces. */
+    this.lastPosition = null;
     this.receivedAtLoad = null;
     this.noDataReported = false;
     this.info = null;
@@ -112,7 +103,6 @@ export class Player {
     v.addEventListener('loadedmetadata', () => this.onMeta());
     v.addEventListener('loadeddata', () => this.onFirstFrame());
     v.addEventListener('playing', () => {
-      this.mediaPlaying = true;
       this.stalled = false;
       this.onFirstFrame();
       this.report();
@@ -120,16 +110,15 @@ export class Player {
       this.renderControls();
       this.scheduleHide();
     });
+    v.addEventListener('play', () => this.report({ pauseChange: true }));
     v.addEventListener('pause', () => {
-      this.mediaPlaying = false;
       this.renderControls();
       this.showControls(true);
-      this.report();
+      this.report({ pauseChange: true });
     });
     v.addEventListener('waiting', () => {
-      this.mediaPlaying = false;
-      this.report();
       this.stalled = true;
+      this.report();
       this.renderCenter();
     });
     v.addEventListener('stalled', () => {
@@ -144,7 +133,6 @@ export class Player {
     });
     v.addEventListener('timeupdate', () => this.onTime());
     v.addEventListener('seeking', () => {
-      this.mediaPlaying = false;
       this.report({ seek: true });
       this.seekStartedAt = performance.now();
       this.stalled = true;
@@ -152,17 +140,14 @@ export class Player {
     });
     v.addEventListener('seeked', () => {
       this.lastSeekMs = Math.round(performance.now() - this.seekStartedAt);
-      this.mediaPlaying = !v.paused && v.readyState >= v.HAVE_FUTURE_DATA;
       this.report();
     });
     v.addEventListener('ended', () => {
-      this.mediaPlaying = false;
       this.report({ ended: true });
       this.showControls(true);
       this.onEnded();
     });
     v.addEventListener('error', () => {
-      this.mediaPlaying = false;
       this.report();
       this.onMediaError();
     });
@@ -217,13 +202,11 @@ export class Player {
     });
     this.el.append(this.subtitleFile);
     this.controls.append(this.seek.el, (this.controlsRow = h('div.row')));
-    if (!this.native) {
-      // When controls wrap, keep captions above their actual height without measuring each frame.
-      new ResizeObserver(([entry]) => {
-        const height = entry.borderBoxSize[0].blockSize;
-        this.subLayer.style.setProperty('--controls-height', height + 'px');
-      }).observe(this.controls, { box: 'border-box' });
-    }
+    // When controls wrap, keep captions above their actual height without measuring each frame.
+    new ResizeObserver(([entry]) => {
+      const height = entry.borderBoxSize[0].blockSize;
+      this.subLayer.style.setProperty('--controls-height', height + 'px');
+    }).observe(this.controls, { box: 'border-box' });
     this.applyVolume();
     document.addEventListener('fullscreenchange', () => this.renderControls());
   }
@@ -282,6 +265,7 @@ export class Player {
     this.loadedAt = performance.now();
     this.firstFrameMs = null;
     this.lastSeekMs = null;
+    this.lastPosition = null;
     this.receivedAtLoad = null;
     this.noDataReported = false;
     this.duration = 0;
@@ -301,9 +285,13 @@ export class Player {
       replace(this.nowPlaying, h('div.disc', null, h('div.art', null, icon(ICONS.music, { size: 48 })), h('h2', null, info.fileName), h('p', null, info.torrentName)));
     }
     replace(this.top, h('span.title', { title: info.fileName }, info.fileName), info.torrentName && info.torrentName !== info.fileName ? h('span.torrent-name', null, '· ', info.torrentName) : null, h('span.spacer'));
+    if (info.kind === 'video' && this.onSwitchCopy) {
+      this.top.append(h('button.btn.secondary.small', { type: 'button', onclick: () => this.onSwitchCopy(info) },
+        info.offlineOnly ? 'Stream another copy' : 'Switch copy'));
+    }
+    this.onTop?.(this.top, info);
     this.statsTimer = setInterval(() => this.pollStats(), STATS_MS);
     this.pollStats();
-    if (this.native) return this.loadNative(info, playId);
     this.video.defaultPlaybackRate = this.settings().playback.defaultSpeed;
     this.video.src = info.url;
     this.video.load();
@@ -323,166 +311,6 @@ export class Player {
     this.renderCenter();
     this.renderControls();
     this.showControls();
-  }
-
-  // ----- the TV's own player (Android TV) -----
-
-  loadNative(info, playId) {
-    this.el.classList.add('native');
-    this.nativeEnded = false;
-    this.nativePosition = info.resumePositionSecs ?? 0;
-    if (!this.playNative(info, this.nativePosition, playId)) this.renderCenter();
-  }
-
-  /**
-   * The TV's player opens the moment Play is pressed, saying "Opening…", and takes the video as
-   * soon as the stream is ready: building it overlaps finding the torrent's peers. `playId` is
-   * the press, so a later one is never confused with it.
-   */
-  prepareNative(playId, title) {
-    if (!this.native?.prepare) return;
-    this.pendingPlayId = playId;
-    this.native.prepare(JSON.stringify({ playId, title }));
-  }
-
-  /** That press came to nothing (the start failed): its waiting player closes. */
-  cancelNative(playId) {
-    if (this.pendingPlayId !== playId) return;
-    this.pendingPlayId = null;
-    this.nativePlayId = null;
-    this.nativeOpen = false;
-    this.native?.cancel?.(playId);
-  }
-
-  /** Opens (or reopens) the stream in the TV's player at `positionSecs`. */
-  playNative(info, positionSecs, playId = null, resumeCurrent = false) {
-    // Preparing, going Back and receiving the stream are independent. Only the outstanding
-    // press can fill its waiting activity. The Resume button opens a fresh visit of its own.
-    if (playId != null && this.native.prepare && playId !== this.pendingPlayId) return false;
-    if (this.viewHidden) {
-      if (playId != null) this.cancelNative(playId);
-      return false;
-    }
-    const sessionId = playId ?? this.nextResumeId--;
-    this.pendingPlayId = null;
-    this.nativePlayId = sessionId;
-    this.nativePosition = positionSecs;
-    this.nativeEnded = false;
-    this.mediaError = null;
-    this.nativeOpen = true;
-    this.renderCenter();
-    const { defaultSpeed, subtitlesByDefault } = this.settings().playback;
-    this.native.play(JSON.stringify({
-      playId: sessionId, streamId: info.streamId, url: info.url, title: info.fileName, resumePositionSecs: positionSecs, resumeCurrent,
-      defaultSpeed, subtitlesByDefault, audioLanguage: this.settings().search?.audioLanguage ?? '',
-      subtitleLanguages: navigator.languages, subtitles: this.nativeSubtitles(info),
-    }));
-    return true;
-  }
-
-  /** Back to the video after leaving the TV's player, where it was left. */
-  resumeNative(playId = null) {
-    if (!this.native || !this.info || (playId == null && (this.nativeOpen || this.pendingPlayId != null))) return false;
-    const resumeCurrent = !this.nativeEnded;
-    return this.playNative(this.info, resumeCurrent ? this.nativePosition : 0, playId, resumeCurrent);
-  }
-
-  /**
-   * The video's own subtitle files, the one to show first marked `selected`, as addresses on
-   * the stream server, which serves each as SRT once it is in: the TV's player loads them
-   * itself and starts the video without waiting for them.
-   */
-  nativeSubtitles(info) {
-    if (!Array.isArray(info.subtitles)) return [];
-    this.subtitleList = { files: info.subtitles, embedded: [] };
-    const urls = new Map(info.subtitles.map((f) => [`file:${f.fileIndex}`, f.url]));
-    const options = this.options().filter((o) => o.enabled && o.id.startsWith('file:') && urls.get(o.id));
-    const first = initialSubtitle(options, rememberedSubtitle(), this.settings().playback.subtitlesByDefault, navigator.languages);
-    const picked = [
-      ...options.filter((o) => o.id === first),
-      ...options.filter((o) => o.id !== first && o.group === 'video'),
-      ...options.filter((o) => o.id !== first && o.group !== 'video'),
-    ].slice(0, MAX_NATIVE_SUBTITLES);
-    return picked.map((o) => ({ label: o.label, language: o.language, selected: o.id === first, forced: Boolean(o.forced && o.group === 'video'), url: urls.get(o.id) }));
-  }
-
-  /** What the TV's player reports: `{ type, streamId, positionSecs, durationSecs, message? }`. */
-  handleNative(ev) {
-    // Back pressed on the player while it was still opening: the viewer left this Play.
-    if (ev?.type === 'closed' && ev.playId != null && ev.playId === this.pendingPlayId) {
-      this.pendingPlayId = null;
-      this.nativeOpen = false;
-      this.nativePlayId = null;
-      this.onLeave?.();
-      return;
-    }
-    const info = this.info;
-    if (!info || !ev || !this.nativeOpen || ev.streamId !== info.streamId) return;
-    if (this.nativePlayId != null && ev.playId != null && ev.playId !== this.nativePlayId) return;
-    if (this.pendingPlayId != null && ev.type !== 'closed') return;
-    if (Number.isFinite(ev.durationSecs) && ev.durationSecs > 0) this.duration = ev.durationSecs;
-    if (Number.isFinite(ev.positionSecs)) this.nativePosition = ev.positionSecs;
-    if (ev.type === 'firstFrame') this.onFirstFrame();
-    else if (ev.type === 'ended') {
-      this.nativeEnded = true;
-      this.onEnded();
-    } else if (ev.type === 'nodata') {
-      // The native player is still waiting. It will close if the app selects another copy.
-      if (!this.noDataReported) {
-        this.noDataReported = true;
-        this.onNoData?.(info, { peers: this.stats?.peersLive ?? 0, receivedBytes: 0 });
-      }
-      return;
-    } else if (ev.type === 'error') {
-      // The TV's player closes after an error, and this view with it: the message goes in a toast.
-      this.mediaError = ev.message || 'The TV could not play this file.';
-      this.stalled = false;
-      this.onError(new Error(this.mediaError));
-    } else if (ev.type === 'closed') {
-      const left = this.nativeOpen && !this.nativeEnded;
-      this.nativeOpen = false;
-      this.renderCenter();
-      if (left && this.pendingPlayId == null) this.onLeave?.();
-      return;
-    }
-    this.renderCenter();
-  }
-
-  /** The middle of the view while the TV's player has the video, or after it closed. */
-  renderNativeCenter() {
-    let key;
-    let content;
-    if (this.mediaError) {
-      key = `error:${this.mediaError}`;
-      content = h('div.loading', { role: 'alert' }, this.mediaError);
-    } else if (this.nativeOpen && !this.firstFrameSeen) {
-      const s = this.stats;
-      const msg = loadingMessage({ firstFrameSeen: false, stalled: true, hasData: (s?.fileDownloaded ?? 0) > 0, bufferedSecs: this.bufferedSecs(), peers: s?.peersLive ?? 0 });
-      key = `loading:${msg}`;
-      content = h('div.loading', null, h('span.spinner'), msg ?? 'Opening…');
-    } else if (this.nativeOpen) {
-      key = 'open';
-      content = h('div.loading', null, 'Playing on the TV');
-    } else if (this.nativeEnded) {
-      const next = this.nextItem();
-      key = next ? 'ended-next' : 'ended';
-      content = h('div.playback-ended', null,
-        h('button.btn.primary.native-resume', { type: 'button', onclick: () => this.resumeNative() }, 'Replay'),
-        next ? h('button.btn.secondary', { type: 'button', onclick: () => this.onNext() }, 'Next') : null,
-        h('button.btn.secondary', { type: 'button', onclick: () => this.onLeave?.() }, 'Back'));
-    } else {
-      key = 'closed';
-      content = h(
-        'button.btn.primary.native-resume',
-        { type: 'button', onclick: () => this.resumeNative() },
-        icon(ICONS.play, { size: 20 }),
-        this.nativePosition > 0 ? ` Resume from ${formatTime(this.nativePosition)}` : ' Play',
-      );
-    }
-    if (key === this.nativeCenter) return;
-    this.nativeCenter = key;
-    replace(this.center, content);
-    if ((key === 'closed' || key.startsWith('ended')) && this.upNext.hidden && this.el.closest('.view.active')) this.center.querySelector('button')?.focus();
   }
 
   // ----- audio the built-in player cannot decode -----
@@ -514,6 +342,7 @@ export class Player {
     }
     if (this.info !== info) return;
     this.audioInfo = a;
+    this.report();
     this.refreshDefaultSubtitle();
     const preferred = a.chosen === null ? null : a.tracks[a.chosen];
     const fallback = this.defaultAudioTrack();
@@ -606,13 +435,6 @@ export class Player {
 
   /** Closes the player's view of the stream (the stream itself is the shell's to stop). */
   unload(clearInfo = true) {
-    // Only this stream's player: a newer one may already be opening for the next video.
-    if (this.nativeOpen) (this.native.stopStream ? this.native.stopStream(this.info?.streamId ?? -1) : this.native.stop());
-    this.nativeOpen = false;
-    this.nativePlayId = null;
-    this.nativeEnded = false;
-    this.nativeCenter = null;
-    this.el.classList.remove('native');
     clearInterval(this.statsTimer);
     clearInterval(this.reportTimer);
     this.statsTimer = null;
@@ -620,7 +442,6 @@ export class Player {
     this.countdown.cancel();
     this.hideUpNext();
     this.resume.hidden = true;
-    this.mediaPlaying = false;
     this.report();
     this.positionReady = false;
     this.pendingStart = null;
@@ -672,8 +493,6 @@ export class Player {
   /** Back to the Playing view: pick up where it was. */
   reveal() {
     this.viewHidden = false;
-    // On a TV, the remote lands on Resume.
-    if (this.native) return this.center.querySelector('.native-resume')?.focus();
     if (this.active && this.wasPlayingBeforeHide && this.pendingStart == null && this.resume.hidden) this.video.play().catch(() => {});
     this.showControls();
   }
@@ -718,12 +537,14 @@ export class Player {
       this.muted = false;
     } else this.muted = !this.muted;
     this.applyVolume();
+    this.report();
   }
 
   setVolume(v) {
     this.volume = Math.min(1, Math.max(0, v));
     if (v > 0) this.muted = false;
     this.applyVolume();
+    this.report();
   }
 
   toggleFullscreen() {
@@ -753,7 +574,7 @@ export class Player {
     else if (k === 'ArrowDown') this.setVolume(Math.max(0, this.volume - 0.05));
     else if (k === 'f' || k === 'F') this.toggleFullscreen();
     else if (k === 'm' || k === 'M') this.toggleMute();
-    else if (!this.native && (k === 'a' || k === 'A')) {
+    else if ((k === 'a' || k === 'A')) {
       const control = this.controlsRow?.querySelector('[data-player-control="Audio tracks"]');
       if (!control) return false;
       control.click();
@@ -786,6 +607,7 @@ export class Player {
   onFirstFrame() {
     if (this.firstFrameSeen) return;
     this.firstFrameSeen = true;
+    rememberPlayback(this.info, 'started');
     this.firstFrameMs = Math.round(performance.now() - this.loadedAt);
     this.stalled = false;
     this.renderCenter();
@@ -814,6 +636,19 @@ export class Player {
       this.stalled = false;
       return this.renderCenter();
     }
+    // An address that answers "not found" also reads as "not supported": in a browser that is
+    // a page without its service worker, and another copy would fail the same way.
+    if (code === 4) {
+      const status = await fetch(info.url, { method: 'HEAD' }).then((res) => res.status, () => 0);
+      if (this.info !== info) return;
+      if (status === 404) {
+        this.mediaError = 'This page cannot reach its own video player. Reload the page (F5), then press play again.';
+        this.stalled = false;
+        return this.renderCenter();
+      }
+    }
+    // A file this player cannot decode: the app may know a copy it can.
+    if ((code === 4 || code === 3) && this.onUnplayable?.(info)) return;
     const msg =
       code === 4
         ? 'The built-in player cannot play this file: its container or codec is not supported. Try a release marked “plays in built-in player” (MP4 or WebM with H.264/VP9/AV1 and AAC/Opus audio).'
@@ -852,32 +687,47 @@ export class Player {
 
   /** Tells the app when this copy has sent nothing since it opened (no frame, almost no bytes). */
   checkNoData(s) {
-    if (this.viewHidden || this.noDataReported || this.firstFrameSeen || !this.onNoData) return;
-    this.receivedAtLoad ??= s.receivedBytes ?? 0;
-    const receivedBytes = (s.receivedBytes ?? 0) - this.receivedAtLoad;
-    if (!sendsNothing({ elapsedMs: performance.now() - this.loadedAt, firstFrame: this.firstFrameSeen, receivedBytes })) return;
+    if (this.noDataReported || !this.onNoData || this.info?.offlineOnly) return;
+    const v = this.video;
+    const now = performance.now();
+    this.receivedAtLoad ??= s.fileDownloaded ?? 0;
+    if (this.viewHidden || v.paused || v.seeking || v.ended || this.lastPosition !== v.currentTime) {
+      this.lastPosition = v.currentTime;
+      this.lastMovement = now;
+      return;
+    }
+    if (this.firstFrameSeen) {
+      if (now - this.lastMovement < 15_000 || v.readyState >= 3) return;
+      this.noDataReported = true;
+      this.onNoData(this.info, { stalled: true });
+      return;
+    }
+    const receivedBytes = (s.fileDownloaded ?? 0) - this.receivedAtLoad;
+    if (!sendsNothing({ elapsedMs: now - this.lastMovement, firstFrame: this.firstFrameSeen, receivedBytes })) return;
     this.noDataReported = true;
     this.onNoData(this.info, { peers: s.peersLive ?? 0, receivedBytes });
   }
 
   report(extra = {}) {
-    // The TV's player reports its own position.
-    if (!this.info || this.native || !this.positionReady || (this.video.seeking && !extra.seek)) return;
+    if (!this.info) return;
+    const state = {
+      hasAudioTracks: Boolean(this.audioInfo?.tracks?.length),
+      volume: this.muted ? 0 : this.volume,
+    };
+    if (this.positionReady || extra.pauseChange) state.paused = this.video.paused || this.video.ended;
+    if (this.positionReady && (!this.video.seeking || extra.seek)) Object.assign(state, {
+      positionSecs: this.video.currentTime,
+      durationSecs: this.duration,
+      playing: !this.video.paused && !this.video.ended && !this.stalled,
+      playbackRate: this.video.playbackRate,
+      sampledAtMs: performance.now(),
+      ended: extra.ended === true,
+      seek: extra.seek === true,
+      firstFrameMs: this.firstFrameMs ?? undefined,
+      lastSeekMs: this.lastSeekMs ?? undefined,
+    });
     this.api
-      .reportPlayback(this.info.streamId, {
-        positionSecs: this.video.currentTime,
-        durationSecs: this.duration,
-        ended: extra.ended === true,
-        paused: this.video.paused || this.video.ended,
-        playing: this.mediaPlaying === true && !this.video.paused && !this.video.ended && !this.video.seeking,
-        playbackRate: this.video.playbackRate,
-        sampledAtMs: performance.timeOrigin + performance.now(),
-        hasAudioTracks: Boolean(this.audioInfo?.tracks?.length),
-        volume: this.muted ? 0 : this.volume,
-        seek: extra.seek === true,
-        firstFrameMs: this.firstFrameMs ?? undefined,
-        lastSeekMs: this.lastSeekMs ?? undefined,
-      })
+      .reportPlayback(this.info.streamId, state)
       .catch(() => {});
   }
 
@@ -1043,7 +893,7 @@ export class Player {
 
   /** Shows the "Up next" card and starts the countdown. */
   atEnd() {
-    return this.native ? this.nativeEnded : this.video.ended;
+    return this.video.ended;
   }
 
   showUpNext(next) {
@@ -1064,7 +914,7 @@ export class Player {
     const previous = this.upNextFocus;
     this.countdown.cancel();
     this.hideUpNext();
-    const focus = this.nativeEnded ? this.center.querySelector('button') : previous;
+    const focus = previous;
     if (focus?.isConnected && focus !== document.body) focus.focus({ preventScroll: true });
     else this.controls.querySelector('button')?.focus();
   }
@@ -1099,11 +949,7 @@ export class Player {
   }
 
   renderCenter() {
-    if (!this.active) {
-      this.nativeCenter = null;
-      return clear(this.center);
-    }
-    if (this.native) return this.renderNativeCenter();
+    if (!this.active) return clear(this.center);
     if (this.mediaError) return replace(this.center, h('div.loading', { role: 'alert' }, this.mediaError));
     const s = this.stats;
     const msg = loadingMessage({

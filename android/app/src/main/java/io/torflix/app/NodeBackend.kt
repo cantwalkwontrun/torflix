@@ -8,6 +8,7 @@ import android.os.Build
 import android.provider.Settings
 import android.os.Handler
 import android.os.Looper
+import android.os.Process as AndroidProcess
 import android.os.SystemClock
 import android.util.Log
 import org.json.JSONObject
@@ -21,20 +22,25 @@ import kotlin.concurrent.thread
 
 /**
  * Torflix's engine: Node.js (shipped as libnode.so) running backend.mjs, the same services as
- * the desktop app, which serves the page, its commands and its events on 127.0.0.1 behind a
- * per-run token. One per app process: it outlives the activities, and starts again if it stops.
+ * the desktop app, which serves its commands, events and pictures to the app's screens
+ * (TvEngine) on 127.0.0.1 behind a per-run token. One per app process: it outlives the
+ * activities, and starts again if it stops.
  */
 object NodeBackend {
     private const val TAG = "TorflixNode"
     private const val READY = "TORFLIX_READY "
+    private const val PID = "TORFLIX_PID "
     /** `TORFLIX_MULTICAST on|off`: sharing to TVs started or stopped (share.js). */
     private const val MULTICAST = "TORFLIX_MULTICAST "
     private const val MAX_RESTARTS = 5
     private const val KEPT_LINES = 12
     private const val STOP_WAIT_MS = 4_000L
 
-    /** Where the page and its commands are served, and the token every request must carry. */
-    data class Bridge(val port: Int, val token: String, val volumeId: String, val downloadDirectory: File) {
+    /** Where the engine's commands are served, and the token every request must carry. */
+    data class Bridge(
+        val port: Int, val token: String, val volumeId: String, val downloadDirectory: File,
+        internal val storageToken: String,
+    ) {
         val origin get() = "http://127.0.0.1:$port"
     }
 
@@ -51,6 +57,7 @@ object NodeBackend {
     private val listeners = CopyOnWriteArraySet<Listener>()
     private val lastLines = ArrayDeque<String>()
     private var process: Process? = null
+    private var processPid: Int? = null
     private var sessionVolume: DownloadVolumes.Target? = null
     /** Held while sharing to TVs: without it Android drops the players' searches on Wi-Fi. */
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -84,7 +91,7 @@ object NodeBackend {
         thread(name = "torflix-node-start") { launch(app, run) }
     }
 
-    /** Retry replaces an unresponsive child and keeps this session's storage target. */
+    /** Retry replaces an unresponsive child before opening a new bridge. */
     @Synchronized
     fun retry(context: Context) {
         restarts = 0
@@ -100,8 +107,8 @@ object NodeBackend {
                 if (stalled != null) {
                     stalled.destroy()
                     var stopped = waitForExit(stalled)
-                    if (!stopped && Build.VERSION.SDK_INT >= 26) {
-                        stalled.destroyForcibly()
+                    if (!stopped) {
+                        killStalledProcess(stalled, run)
                         stopped = waitForExit(stalled)
                     }
                     if (!stopped) return@thread fail(run, app.getString(R.string.engine_stop_timeout))
@@ -113,10 +120,26 @@ object NodeBackend {
             synchronized(this) {
                 if (generation != run) return@thread
                 process = null
+                processPid = null
                 multicast(null, false)
             }
             launch(app, run)
         }
+    }
+
+    @Synchronized
+    private fun killStalledProcess(child: Process, run: Long) {
+        if (process !== child || generation != run) return
+        try {
+            child.exitValue()
+            return
+        } catch (_: IllegalThreadStateException) {
+            // This is still the same live child.
+        }
+        val pid = processPid
+        // Some Android Process implementations send SIGTERM even from destroyForcibly().
+        if (pid != null) AndroidProcess.killProcess(pid)
+        else if (Build.VERSION.SDK_INT >= 26) child.destroyForcibly()
     }
 
     /** Older Android releases only supply an untimed Process.waitFor. */
@@ -156,13 +179,23 @@ object NodeBackend {
             }
             val root = unpack(app)
             val token = randomHex(16)
+            val storageToken = randomHex(16)
             val downloads = DownloadVolumes.forLaunch(app, synchronized(this) { sessionVolume })
-            val builder = ProcessBuilder(node.path, File(root, "backend.mjs").path).directory(root)
+            val fallback = DownloadVolumes.privateFallback(app)
+            // Report the PID before Node starts. exec keeps it the same for the engine,
+            // including on Android versions where java.lang.Process has no pid() method.
+            val builder = ProcessBuilder(
+                "/system/bin/sh", "-c", "echo TORFLIX_PID \$\$; exec \"\$@\"",
+                "torflix-node", node.path, File(root, "backend.mjs").path,
+            ).directory(root)
             builder.environment().apply {
                 put("TORFLIX_TOKEN", token)
+                put("TORFLIX_STORAGE_TOKEN", storageToken)
                 put("TORFLIX_DATA", File(app.filesDir, "data").path)
                 put("TORFLIX_DOWNLOADS", downloads.directory.path)
-                if (downloads.preferredUnavailable) put("TORFLIX_DOWNLOADS_FALLBACK", "1")
+                put("TORFLIX_VOLUME_ID", downloads.id)
+                if (downloads.fallback) put("TORFLIX_DOWNLOADS_FALLBACK", "1")
+                fallback?.let { put("TORFLIX_PRIVATE_DOWNLOADS", it.directory.path) }
                 put("TORFLIX_STATIC", root.path)
                 put("UV_THREADPOOL_SIZE", "16")
                 put("HOME", app.filesDir.path)
@@ -176,18 +209,33 @@ object NodeBackend {
                 if (generation != run) return
                 builder.start().also {
                     process = it
+                    processPid = null
                     sessionVolume = downloads
                     starting = false
                 }
             }
             Log.i(TAG, "started ${node.path}")
             read(p.errorStream) { line -> keep(line); Log.w(TAG, line) }
+            var firstLine = true
             read(p.inputStream) { line ->
+                if (firstLine) {
+                    firstLine = false
+                    if (line.startsWith(PID)) {
+                        val pid = line.removePrefix(PID).toIntOrNull()?.takeIf { it > 1 && it != AndroidProcess.myPid() }
+                        synchronized(this) { if (process === p) processPid = pid }
+                        return@read
+                    }
+                }
                 if (line.startsWith(READY)) {
-                    val port = JSONObject(line.removePrefix(READY)).getInt("port")
-                    val b = Bridge(port, token, downloads.id, downloads.directory)
+                    val ready = JSONObject(line.removePrefix(READY))
+                    val target = listOfNotNull(downloads, fallback).firstOrNull {
+                        it.id == ready.optString("volumeId", downloads.id) &&
+                            it.directory.path == ready.optString("downloadDirectory", downloads.directory.path)
+                    } ?: return@read
+                    val b = Bridge(ready.getInt("port"), token, target.id, target.directory, storageToken)
                     synchronized(this) {
                         if (generation != run || process !== p) return@read
+                        sessionVolume = target
                         bridge = b
                     }
                     main.post { if (bridge === b) listeners.forEach { it.onReady(b) } }
@@ -213,6 +261,7 @@ object NodeBackend {
             if (process !== p) return
             // Even a child superseded by Retry may exit after the retry timed out.
             process = null
+            processPid = null
             bridge = null
             multicast(null, false)
             if (stopping) {
@@ -244,8 +293,8 @@ object NodeBackend {
     }
 
     /**
-     * Copies the backend and the pages out of the APK the first time, and again after every
-     * install of a new build (the file names in the APK cannot be run or served as they are).
+     * Copies the backend and its icon out of the APK the first time, and again after every
+     * install of a new build (the files in the APK cannot be run or read as they are).
      */
     private val assetLock = Any()
 

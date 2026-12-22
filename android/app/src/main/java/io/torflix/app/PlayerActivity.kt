@@ -48,14 +48,14 @@ import java.lang.ref.WeakReference
 import java.util.Locale
 
 /**
- * The TV's own player for a Torflix stream. It plays what the WebView's player cannot (Matroska,
- * HEVC, and Dolby or DTS audio: decoded by the TV, passed through to the receiver, or, on TVs with
- * no decoder an app may use, decoded by FFmpeg's, built by tools/android/build-ffmpeg.sh), reports
- * the position to the engine as the desktop player does, and tells the page when the first frame
- * shows, when the video ends, and when the viewer leaves.
+ * The TV's own player for a Torflix stream. It plays Matroska, HEVC, and Dolby or DTS audio
+ * (decoded by the TV, passed through to the receiver, or, on TVs with no decoder an app may use,
+ * decoded by FFmpeg's, built by tools/android/build-ffmpeg.sh), reports the position to the
+ * engine as the desktop player does, and tells the TV screens (TvShell's PlayerScreen) when the
+ * first frame shows, when the video ends, and when the viewer leaves.
  *
- * The request (EXTRA_SPEC), as MainActivity passes on the page's: `{ streamId, url, title,
- * resumePositionSecs, subtitles: [{ label, language, selected, file }] }`.
+ * The request (EXTRA_SPEC), as MainActivity passes on the screens': `{ playId, streamId, url,
+ * title, resumePositionSecs, subtitles: [{ label, language, selected, url | file }] }`.
  */
 class PlayerActivity : Activity() {
     companion object {
@@ -66,10 +66,6 @@ class PlayerActivity : Activity() {
         private const val STATUS_MS = 1_500L
         private const val NOTICE_MS = 10_000L
         private const val CHOOSE_SUBTITLE_FILE = 3001
-        /** The desktop's rule (shared/copies.js): a copy that sends this little in this long is given up. */
-        private const val NO_DATA_MS = 20_000L
-        private const val NO_DATA_BYTES = 2L * 1024 * 1024
-
         /** How long a player opened at a Play press waits for its stream before giving up. */
         private const val PENDING_MS = 90_000L
 
@@ -84,7 +80,7 @@ class PlayerActivity : Activity() {
         }
 
         /**
-         * The page stopped a stream (another video, or the torrent went away): its player closes,
+         * The screens stopped a stream (another video, or the torrent went away): its player closes,
          * not one already opening for the next video. Null: whatever it shows.
          */
         fun closeFromApp(streamId: Int?) {
@@ -106,7 +102,7 @@ class PlayerActivity : Activity() {
     private lateinit var trackControls: PlaybackTrackControls
     private var subtitlePickerStream: Int? = null
     private var subtitlePickerWasPlaying = false
-    /** What the swarm is doing while the video starts or buffers: the page that says so is hidden. */
+    /** What the swarm is doing while the video starts or buffers: the screen that says so is hidden. */
     private lateinit var status: TextView
     /** Something the viewer should know while the video plays, such as sound the TV cannot play. */
     private lateinit var notice: TextView
@@ -126,9 +122,10 @@ class PlayerActivity : Activity() {
     private var lastSeekMs: Long? = null
     private var ended = false
     private var closedSent = false
-    /** Bytes received when this video opened, and whether the renderer was told it might be stuck. */
-    private var receivedAtOpen: Long? = null
-    private var noDataReported = false
+    private val health = PlaybackHealth()
+    private var smartPlayback = false
+    private var offline = false
+    private var video = false
     private val tick = object : Runnable {
         override fun run() {
             report()
@@ -154,7 +151,10 @@ class PlayerActivity : Activity() {
             setShowPreviousButton(false)
             setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS)
         }
-        trackControls = PlaybackTrackControls(this, view, ::chooseSubtitleFile)
+        trackControls = PlaybackTrackControls(this, view, ::chooseSubtitleFile) { action ->
+            report()
+            emit(action)
+        }
         status = TextView(this).apply {
             setTextColor(Color.WHITE)
             textSize = 18f
@@ -242,8 +242,11 @@ class PlayerActivity : Activity() {
         seekStartedAt = 0L
         ended = false
         closedSent = false
-        receivedAtOpen = null
-        noDataReported = false
+        health.reset()
+        smartPlayback = spec.optBoolean("smartPlayback")
+        offline = spec.optBoolean("offlineOnly")
+        video = spec.optBoolean("video", true)
+        trackControls.copyControls(video, offline, spec.optBoolean("canUndoCopy"))
         showStatus("Opening…")
         main.removeCallbacks(statusTick)
         main.post(statusTick)
@@ -278,7 +281,7 @@ class PlayerActivity : Activity() {
         main.postDelayed(tick, REPORT_MS)
     }
 
-    /** The torrent's subtitle files, as SRT files (written by MainActivity) the player loads itself. */
+    /** Sidecar subtitles from the local stream server. */
     private fun subtitles(list: JSONArray?): List<MediaItem.SubtitleConfiguration> {
         if (list == null) return emptyList()
         return (0 until list.length()).mapNotNull { i ->
@@ -363,6 +366,7 @@ class PlayerActivity : Activity() {
 
         override fun onTracksChanged(tracks: Tracks) {
             trackControls.onTracksChanged(tracks)
+            report()
             // A video with sound none of the decoders can play would otherwise play silent, unexplained.
             val audio = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
             if (audio.isEmpty() || tracks.isTypeSelected(C.TRACK_TYPE_AUDIO)) return hideNotice()
@@ -376,6 +380,9 @@ class PlayerActivity : Activity() {
             if (streamId < 0) return
             Log.i(TAG, "stream $streamId: ${stateName(state)} at ${p.currentPosition / 1000} s, buffered to ${p.bufferedPosition / 1000} s")
             if (state == Player.STATE_READY) {
+                if (video && p.currentTracks.groups.none { it.type == C.TRACK_TYPE_AUDIO }) {
+                    showNotice("No audio track. Use Switch copy to try another version.")
+                }
                 // Audio alone has no frame to render: ready to play is its first frame.
                 if (!p.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)) firstFrame()
                 if (seekStartedAt > 0) {
@@ -395,12 +402,21 @@ class PlayerActivity : Activity() {
             report()
         }
 
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            report()
+        }
+
         override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+            report()
+        }
+
+        override fun onVolumeChanged(volume: Float) {
             report()
         }
 
         override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
             if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                health.clearWait()
                 seekStartedAt = SystemClock.elapsedRealtime()
                 report(seek = true)
             }
@@ -409,6 +425,18 @@ class PlayerActivity : Activity() {
         override fun onPlayerError(error: PlaybackException) {
             if (streamId < 0) return
             Log.w(TAG, "playback failed", error)
+            val p = player ?: return
+            val format = (error as? androidx.media3.exoplayer.ExoPlaybackException)?.rendererFormat
+            if (smartPlayback && format != null && MimeTypes.isAudio(format.sampleMimeType) && trackControls.retryAudio(p, format)) {
+                showNotice("Trying another audio track…")
+                return
+            }
+            if (video) {
+                showStatus(if (offline) "Cannot read this download. Check the storage device or stream another copy."
+                    else "Playback failed. Choose Switch copy to try another version.")
+                view.showController()
+                return
+            }
             emit("error", "The TV could not play this file (${error.errorCodeName}).")
             finish()
         }
@@ -417,14 +445,33 @@ class PlayerActivity : Activity() {
     /** Peers, speed and progress from the engine while the video starts or buffers. */
     private fun pollStatus() {
         val p = player ?: return
+        if (p.playerError != null || isFinishing || streamId < 0) return
         val starting = firstFrameMs == null
+        val active = video && smartPlayback && !offline && hasWindowFocus() && p.playWhenReady &&
+            p.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE &&
+            (p.playbackState == Player.STATE_BUFFERING || p.playbackState == Player.STATE_READY) &&
+            (p.duration == C.TIME_UNSET || p.duration - p.currentPosition > 2_000)
+        val frames = p.videoDecoderCounters?.run { ensureUpdated(); renderedOutputBufferCount }
+        when (health.sample(SystemClock.elapsedRealtime(), active, starting, p.currentPosition, p.totalBufferedDuration, frames)) {
+            PlaybackHealth.Action.WARN -> showNotice("Playback is stuck. You can choose Switch copy.")
+            PlaybackHealth.Action.RETRY -> {
+                showNotice("Restarting playback here…")
+                val position = p.currentPosition
+                p.stop()
+                p.seekTo(position)
+                p.prepare()
+            }
+            PlaybackHealth.Action.SWITCH -> {
+                report()
+                emit("nodata")
+            }
+            null -> Unit
+        }
         if (!starting && p.playbackState != Player.STATE_BUFFERING) return hideStatus()
         val id = streamId
         Rpc.call("streamStats", JSONArray().put(id)) { value ->
             val s = value as? JSONObject ?: return@call
             if (id != streamId || isFinishing) return@call
-            val received = s.optLong("receivedBytes")
-            val since = received - (receivedAtOpen ?: received.also { receivedAtOpen = it })
             val peers = s.optInt("peersLive")
             val rate = rateText(s.optDouble("downloadBps"))
             val peersText = "$peers peer${if (peers == 1) "" else "s"}"
@@ -437,12 +484,6 @@ class PlayerActivity : Activity() {
                     else -> "Buffering… · ↓ $rate · $peersText"
                 },
             )
-            // Let the page choose whether to switch. Keep buffering if there is no replacement.
-            if (!offline && firstFrameMs == null && !noDataReported && SystemClock.elapsedRealtime() - openedAt >= NO_DATA_MS && since < NO_DATA_BYTES) {
-                noDataReported = true
-                Log.i(TAG, "stream $streamId: nothing arrived in ${NO_DATA_MS / 1000} s ($since bytes, $peers peers)")
-                emit("nodata", "Nothing arrived in ${NO_DATA_MS / 1000} seconds.")
-            }
         }
     }
 

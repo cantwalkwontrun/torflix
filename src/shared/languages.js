@@ -57,6 +57,7 @@ export function releaseAudioLanguages(title) {
   const languages = new Set();
   const parts = text.split(/(\[[^\]]*\]|\([^)]*\))/);
   let offset = 0;
+  let prefix = '';
   for (const part of parts) {
     const tagged = part.startsWith('[') || part.startsWith('(');
     const inReleaseTags = marker >= 0 && offset + part.length > marker;
@@ -66,21 +67,26 @@ export function releaseAudioLanguages(title) {
       if (!aliases.has(words[i])) { i++; continue; }
       const first = i;
       while (aliases.has(words[i])) i++;
-      const before = words[first - 1] ?? '';
+      // A label immediately before a bracket belongs to that group, e.g. Subs:[French].
+      const before = words[first - 1] ?? prefix;
       const after = words[i] ?? '';
       const explicit = AUDIO.test(before) || AUDIO.test(after);
-      if (SUBTITLE.test(after) || (SUBTITLE.test(before) && !AUDIO.test(after))) continue;
+      // In "Audio French Subs English" the next label starts a new group.
+      const audioPrefix = AUDIO.test(before) && SUBTITLE.test(after) && aliases.has(words[i + 1]);
+      if ((SUBTITLE.test(after) && !audioPrefix) || (SUBTITLE.test(before) && !AUDIO.test(after))) continue;
       if (!inReleaseTags && !explicit) continue;
       for (const word of words.slice(first, i)) {
         if (word.length > 2 || explicit || (tagged && words.length === i - first)) languages.add(aliases.get(word));
       }
     }
+    prefix = tagged ? '' : words.at(-1) ?? '';
     offset += part.length;
   }
   return [...languages];
 }
 
 export function matchesAudioLanguage(result, language) {
-  return !language || result.quality?.kind === 'notVideo' ||
-    (result.audioLanguages ?? releaseAudioLanguages(result.title)).includes(language);
+  if (!language || ['audio', 'notVideo'].includes(result.quality?.kind)) return true;
+  const languages = result.audioLanguages ?? releaseAudioLanguages(result.title);
+  return languages.length === 0 || languages.includes(language);
 }

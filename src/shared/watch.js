@@ -18,8 +18,8 @@ export function watchCheckpoint(item) {
   return at > 0 ? { at, positionSecs, durationSecs, completed, replaying } : null;
 }
 
+export const fileKey = (item) => item.infoHash.toLowerCase() + ':' + item.fileIndex;
+
 export function mergeLibraryItem(history, download) {
   return { ...history, ...download, episode: download.episode ?? history?.episode };
 }
-
-export const fileKey = (item) => item.infoHash.toLowerCase() + ':' + item.fileIndex;
