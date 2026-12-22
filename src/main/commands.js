@@ -7,15 +7,11 @@
 // opening a folder or a link, and the version come in as `platform`.
 
 import { Buffer } from 'node:buffer';
-import { randomUUID } from 'node:crypto';
-import { open, unlink } from 'node:fs/promises';
-import { join } from 'node:path';
 import { fileKind, isImage, MAX_TORRENT_LINK_LENGTH } from '../shared/files.js';
-import { episodeDetails } from './offline-downloads.js';
+import { episodeDetails } from '../shared/episodes.js';
 import { hasSeasonYear, tvmazeIdOf } from '../shared/meta/tvmaze.js';
 import { EngineError } from './engine.js';
 import { checkFolder } from './settings.js';
-import { managedCacheDir } from './cache.js';
 
 const MAX_TORRENT_FILE = 10 * 1024 * 1024;
 const MAX_IMAGE_PREVIEW = 5 * 1024 * 1024;
@@ -27,31 +23,6 @@ const isHash = (v) => typeof v === 'string' && /^[0-9a-f]{40}$/i.test(v);
 function fail(kind, message) {
   const e = new EngineError(kind, message);
   return e;
-}
-
-async function verifyDownloadFolder(dataDir, directory) {
-  const issue = checkFolder(directory);
-  if (issue) throw fail('storage', issue);
-  const target = await managedCacheDir(dataDir, directory, { inspect: true }).catch((err) => {
-    throw fail('storage', err.message);
-  });
-  const file = join(target, `.torflix-write-${randomUUID()}.tmp`);
-  try {
-    const handle = await open(file, 'wx+');
-    try {
-      const marker = Buffer.from('Torflix');
-      const actual = Buffer.alloc(marker.length);
-      const { bytesWritten } = await handle.write(marker, 0, marker.length, 0);
-      const { bytesRead } = await handle.read(actual, 0, actual.length, 0);
-      if (bytesWritten !== marker.length || bytesRead !== marker.length || !actual.equals(marker)) {
-        throw new Error('The download folder did not return the test data.');
-      }
-    } finally {
-      await handle.close().finally(() => unlink(file));
-    }
-  } catch {
-    throw fail('storage', 'Torflix could not verify this folder. Choose a folder that can be read and written.');
-  }
 }
 
 function shape(err) {
@@ -186,7 +157,8 @@ export function createCommands(ctx, platform) {
       throw fail('notDownloaded', 'This file is no longer in Downloads.');
     }
     const episode = episodeDetails(req.episode);
-    const info = await streams.start({ source, bytes, fileIndex, infoHash, pick, episode, positionSecs, offlineOnly });
+    const info = await streams.start({ source, bytes, fileIndex, infoHash, pick, episode, positionSecs, offlineOnly,
+      replacing: req.replacing === true, expectedEpisode: optionalPick(req.expectedEpisode) });
     if (preloader.status()?.infoHash && preloader.status().infoHash !== info.infoHash) preloader.cancel().catch(() => {});
     preloader.claim(info.infoHash);
     return info;
@@ -199,9 +171,9 @@ export function createCommands(ctx, platform) {
     if (!isInt(id)) throw fail('invalid', 'Bad stream id.');
     return streams.stats(id);
   });
-  handle('reportPlayback', (id, report) => {
+  handle('reportPlayback', async (id, report) => {
     if (!isInt(id) || !report || typeof report !== 'object') return false;
-    streams.report(id, {
+    const saved = await streams.report(id, {
       positionSecs: Number(report.positionSecs),
       durationSecs: Number(report.durationSecs),
       ended: report.ended === true,
@@ -210,12 +182,13 @@ export function createCommands(ctx, platform) {
       sampledAtMs: report.sampledAtMs,
       playbackRate: report.playbackRate,
       hasAudioTracks: report.hasAudioTracks,
+      audioState: report.audioState,
       volume: report.volume,
       seek: report.seek === true,
       firstFrameMs: typeof report.firstFrameMs === 'number' ? report.firstFrameMs : undefined,
       lastSeekMs: typeof report.lastSeekMs === 'number' ? report.lastSeekMs : undefined,
     });
-    return true;
+    return saved !== false;
   });
   handle('streamSubtitles', (id) => {
     if (!isInt(id)) throw fail('invalid', 'Bad stream id.');
@@ -376,11 +349,15 @@ export function createCommands(ctx, platform) {
   });
   handle('chooseDownloadDir', async () => {
     const folder = await platform.chooseFolder({ title: 'Choose the download folder', create: true });
-    if (folder) await verifyDownloadFolder(ctx.dataDir, folder);
+    if (folder) await ctx.verifyDownloadFolder(folder);
     return folder;
   });
   handle('cacheUsage', () => cache.usage());
   handle('shareStatus', () => ctx.share.status());
+  handle('phoneRemoteStatus', () => ctx.phoneRemote.status());
+  handle('phoneRemotePair', () => ctx.phoneRemote.pair());
+  handle('phoneRemoteForget', (id) => ctx.phoneRemote.forget(id));
+  handle('phoneRemoteAck', (id, handled, outcome) => ctx.phoneRemote.ack(id, handled, outcome));
   handle('clearCache', () => cache.clear());
   handle('openDownloadDir', (which) => platform.openPath(which === 'cache' ? cache.downloadDir : downloadDir));
   handle('openLink', async (url) => {
@@ -390,6 +367,20 @@ export function createCommands(ctx, platform) {
   });
 
   // ----- file explorer previews -----
+  // The community (social.js): one command, the action by name.
+  handle('social', (action, args) => {
+    if (typeof action !== 'string' || action.length > 32 || (args !== undefined && args !== null && typeof args !== 'object')) throw fail('badRequest', 'That is not a community request.');
+    return ctx.social.call(action, args ?? {});
+  });
+
+  // The bridge (bridge.js): its state, for Settings.
+  handle('bridge', async (action) => {
+    const { bridge, quic } = ctx;
+    if (!bridge) throw fail('badRequest', 'This Torflix has no bridge.');
+    if (action !== 'status') throw fail('badRequest', 'That is not a bridge request.');
+    return { ...bridge.status(), trackers: bridge.trackers, pipes: bridge.pipes?.ports.size ?? 0, quic: quic?.status() ?? null };
+  });
+
   handle('previewFile', async (id, fileIndex) => {
     const e = entryOf(id);
     if (!isInt(fileIndex)) throw fail('invalid', 'Bad file index.');

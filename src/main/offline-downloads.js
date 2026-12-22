@@ -3,16 +3,16 @@
 // Explicit downloads use the playback cache and have their own catalogue. The existing scheduler handles peers, priorities and piece verification.
 
 import { randomUUID } from 'node:crypto';
-import { existsSync, statfsSync } from 'node:fs';
+import { existsSync, realpathSync, statfsSync } from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { episodeFile, episodeOf, episodeTag, sameSeries } from '../shared/episodes.js';
+import { episodeDetails, episodeFile, episodeOf, episodeTag, sameSeries } from '../shared/episodes.js';
 import { tvmazeIdOf } from '../shared/meta/tvmaze.js';
 import { fileName, isExtra, magnetHash, MAX_TORRENT_LINK_LENGTH, playTarget } from '../shared/files.js';
 import { titleKey } from '../shared/release.js';
-import { resumePosition } from '../shared/watch.js';
+import { fileKey, resumePosition } from '../shared/watch.js';
 import { EngineError } from './engine.js';
-import { deviceSpace, storedRelativePath, watchedCacheBytes } from './cache.js';
+import { deviceSpace, originalCache, storedRelativePath, watchedCacheBytes } from './cache.js';
 import { emptyQueue, validateQueue } from './library.js';
 import { downloadedOf } from './pieces.js';
 import { JsonStore } from './store.js';
@@ -22,19 +22,6 @@ const TEMPORARY_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
 const DISK_CHECK_INTERVAL = 30_000;
 const DISK_CHECK_WORKERS = 8;
 
-export function episodeDetails(value) {
-  if (typeof value?.series !== 'string' || !value.series.trim() ||
-    typeof value.seriesKey !== 'string' || !value.seriesKey ||
-    !Number.isInteger(value.season) || value.season < 0 || value.season >= 200 ||
-    !Number.isInteger(value.episode) || value.episode < 0 || value.episode >= 5000) return null;
-  const tvmazeId = tvmazeIdOf({ seriesKey: value.seriesKey, tvmazeId: value.tvmazeId });
-  return { series: value.series.trim().slice(0, 300), seriesKey: value.seriesKey.slice(0, 300),
-    season: value.season, episode: value.episode,
-    ...(Number.isInteger(value.year) && value.year >= 1870 && value.year <= 2100 ? { year: value.year } : {}),
-    ...(tvmazeId ? { tvmazeId } : {}) };
-}
-
-const fileKey = (item) => item.infoHash + ':' + item.fileIndex;
 const queuedHash = (row) => row.infoHash ?? magnetHash(row.source, MAX_TORRENT_LINK_LENGTH);
 
 function sameEpisode(a, b) {
@@ -93,6 +80,7 @@ function catalogue(value) {
         ...item,
         episode: episodeDetails(original.episode),
         filePath: typeof original.filePath === 'string' ? original.filePath : null,
+        cacheRoot: typeof original.cacheRoot === 'string' ? original.cacheRoot : null,
         storageRoot: typeof original.storageRoot === 'string' ? original.storageRoot : null,
         retention: original.retention === 'temporary' ? 'temporary' : 'permanent',
         requestedAt: Number.isSafeInteger(original.requestedAt) && original.requestedAt > 0 ? original.requestedAt : null,
@@ -109,6 +97,8 @@ export class OfflineDownloads {
   } }) {
     this.engine = engine;
     this.downloadDir = downloadDir;
+    this.cacheRoot = engine.downloadDir && path.basename(engine.downloadDir).startsWith('Torflix-cache-')
+      ? engine.downloadDir : null;
     this.preloader = preloader;
     this.settings = settings;
     this.library = library;
@@ -137,15 +127,33 @@ export class OfflineDownloads {
     }
     this.items = [];
     let migrated = false;
+    const roots = new Map();
+    const onCurrentDrive = (folder) => {
+      if (!this.cacheRoot) return path.relative(folder, downloadDir) === '';
+      if (!roots.has(folder)) {
+        try {
+          // Match the native realpath used when registering the cache, including
+          // Windows short names and paths with a device namespace.
+          roots.set(folder, path.relative(realpathSync.native(folder), path.dirname(this.cacheRoot)) === '');
+        } catch {
+          roots.set(folder, false);
+        }
+      }
+      return roots.get(folder);
+    };
+    const original = this.cacheRoot && loaded.items.some((item) => !item.cacheRoot)
+      ? originalCache(dataDir, this.cacheRoot) : null;
     for (const item of loaded.items) {
       // A recovery launch must keep unscoped, pre-upgrade rows on their original volume.
       const bound = item.storageRoot ?? (recovering ? legacyDownloadDir : null);
-      const visible = bound
-        ? path.relative(bound, downloadDir) === ''
+      const local = bound ? onCurrentDrive(bound)
         : !holdUnscoped && (!this.isCachedTemporary(item) || this.#cachedLocation(item));
+      const visible = item.cacheRoot
+        ? this.cacheRoot !== null && path.relative(item.cacheRoot, this.cacheRoot) === ''
+        : local && original === this.cacheRoot;
       if (visible) {
-        this.items.push({ ...item, storageRoot: downloadDir });
-        if (!item.storageRoot) migrated = true;
+        this.items.push({ ...item, storageRoot: downloadDir, cacheRoot: this.cacheRoot });
+        if (!item.storageRoot || item.cacheRoot !== this.cacheRoot) migrated = true;
       } else {
         this.otherRoots.push(bound ? { ...item, storageRoot: bound } : item);
         if (bound && !item.storageRoot) migrated = true;
@@ -416,6 +424,7 @@ export class OfflineDownloads {
       sizeBytes: selected.length,
       filePath: selected.path,
       storageRoot: this.downloadDir,
+      cacheRoot: this.cacheRoot,
       episode,
       retention,
       requestedAt,

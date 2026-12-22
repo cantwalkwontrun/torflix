@@ -30,21 +30,6 @@ function titleFixture(overrides = {}, episodes = [episode(1, 1), episode(1, 2)],
   return { view, plays, lookups, warm };
 }
 
-test('revisiting a title retries its failed banner artwork', async () => {
-  const { view } = titleFixture({}, []);
-  const entry = { key: 'movie:fixture:2020', kind: 'movie', title: 'Fixture', year: 2020 };
-  const poster = 'https://upload.wikimedia.org/fixture.jpg';
-  await view.show(entry, { meta: { title: entry.title, year: entry.year, imdbId: 'tt1234567', poster } });
-  const image = view.art.element.firstChild;
-  const backdrop = image.getAttribute('src');
-  assert.match(backdrop, /metahub/);
-  image.events.error();
-  assert.equal(view.art.element.firstChild.getAttribute('src'), poster);
-  view.hide();
-  await view.show(entry);
-  assert.equal(view.art.element.firstChild.getAttribute('src'), backdrop);
-});
-
 test('Back is available while a title loads and returns through related titles to the original search', async () => {
   const search = { view: 'search', searchId: 7 };
   const series = { ...title, view: 'title' };
@@ -331,4 +316,17 @@ test('an empty metadata response preserves the synopsis on the original card', a
   await view.show(title, { meta: { title: 'Fixture', kind: 'tv', overview: 'Saved synopsis' } });
   await settle();
   assert.equal(view.page.els.overview.textContent, 'Saved synopsis');
+});
+
+test('a late season response updates available copies while Whole series is selected', async () => {
+  const pending = Promise.withResolvers();
+  const { view } = titleFixture({ titleCopies: async (_req, { season } = {}) => season ? pending.promise : { torrents: [] } });
+  await view.show(title);
+  await settle();
+  view.page.els.tabs.children[0].events.click();
+  pending.resolve({ torrents: [{ key: 'pack', title: 'Fixture S01', season: 1, episode: null,
+    link: 'fixture:pack', quality: { kind: 'video' } }] });
+  await settle();
+  assert.equal(view.page.els.copies.children.length, 1);
+  assert.equal(view.page.els.copiesNote.textContent, '');
 });

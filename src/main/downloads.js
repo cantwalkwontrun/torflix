@@ -176,7 +176,7 @@ export class Downloads {
       else if (storageHold) decision = { download: false, state: 'queued', waitReason: storageWait };
       else if (!explicit) decision = { download: false, state: 'queued' };
       else if (backingOff) decision = { download: false, state: 'failed', error: failure.error };
-      else if (pressure === 'starving' && (!watchingKey || key !== watchingKey)) decision = { download: false, state: 'queued', waitReason: 'playback' };
+      else if (pressure === 'starving' && !isWatching) decision = { download: false, state: 'queued', waitReason: 'playback' };
       else if (maxActive !== null && !activeTorrents.has(key) && activeTorrents.size >= maxActive) decision = { download: false, state: 'queued', waitReason: 'limit' };
       else {
         activeTorrents.add(key);
@@ -328,7 +328,8 @@ export class Downloads {
     if (!t || t.destroyed) return;
     const watched = stream && stream.entry === entry;
     // Also a torrent watched before that a title page is getting ready to play again.
-    const needed = watched || entry.bgSelected.size > 0 || entry.warming;
+    // Or one the bridge is fetching for a browser tab (bridge.js).
+    const needed = watched || entry.bgSelected.size > 0 || entry.warming || entry.bridging;
     if (needed) {
       if (entry.bgSelected.size) entry.seedingSince = null;
       if (!watched || !stream.offlineOnly || entry.bgSelected.size > 0 || entry.warming) entry.wake?.();

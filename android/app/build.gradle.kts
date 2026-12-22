@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //
 // Torflix for Android TV. What it ships besides its own code is made by two tools:
-//   tools/android/build.mjs       (npm run android:build)  the backend and pages → src/main/assets/torflix/
+//   tools/android/build.mjs       (npm run android:build)  the backend → src/main/assets/torflix/
 //   tools/android/build-node.sh   (in WSL)                  Node.js → src/main/jniLibs/<abi>/libnode.so
 //   tools/android/build-ffmpeg.sh (in WSL)                  FFmpeg's audio decoders → src/main/jniLibs/<abi>/libffmpegJNI.so,
 //                                                           and Media3's FFmpeg extension → src/main/ffmpeg/java
@@ -89,6 +89,7 @@ kotlin {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation("androidx.media3:media3-exoplayer:1.11.1")
     implementation("androidx.media3:media3-ui:1.11.1")
     // The annotations Media3's FFmpeg extension classes are written with; needed to compile them only.

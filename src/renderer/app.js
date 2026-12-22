@@ -4,8 +4,10 @@
 // reached from the rail or with Back/Forward (Alt+←/→, the mouse's side buttons). The search
 // page keeps its results. Leaving the player keeps the stream open; coming back resumes it.
 
-import { h, replace, setIfChanged } from './lib/dom.js';
+import { startPhoneNavigation } from './lib/phone-navigation.js';
+import { h, replace, icon, ICONS, setIfChanged } from './lib/dom.js';
 import { closeChoiceMenu } from './lib/choice-menu.js';
+import { rememberPlayback, retryChoice } from './lib/recent-playback.js';
 import { Nav, VIEWS } from './lib/nav.js';
 import { toast } from './lib/toast.js';
 import { formatRate } from '../shared/format.js';
@@ -27,16 +29,20 @@ import { LibraryView } from './views/library.js';
 import { DownloadsView } from './views/downloads.js';
 import { FilesView } from './views/files.js';
 import { SettingsView } from './views/settings.js';
+import { CommunityView } from './views/community.js';
+import { Discussion, titleNamed, titleOf } from './views/discussion.js';
 import { Player } from './views/player.js';
 import { UpdateNotice } from './views/updates.js';
-import { isAndroid, startTv } from './lib/tv.js';
+import { BridgePrompt } from './views/bridge-prompt.js';
+import { PrototypeNotice } from './views/prototype-notice.js';
+import { APP_URL, appLink } from '../shared/app-link.js';
 
 const api = window.tp;
-const updates = new UpdateNotice(api);
-const android = isAndroid(api);
-const native = android ? (window.tpNative ?? null) : null;
-const tvLayout = android && native?.usesTvLayout?.() !== false;
-if (android) document.documentElement.classList.add('android');
+const updates = api.platform !== 'web' && api.checkForUpdates ? new UpdateNotice(api) : null;
+// In a browser tab, somebody who has not joined is told what joining gets them, when they play.
+const bridgePrompt = api.platform === 'web' ? new BridgePrompt(api, { onJoin: () => navigate('community') }) : null;
+// In a browser tab, Torflix says it is an experimental prototype: a notice and a tag in the rail.
+const prototypeNotice = api.platform === 'web' ? new PrototypeNotice(api) : null;
 const offlineEnabled = typeof api.downloadOffline === 'function';
 const DOWNLOADS_POLL_MS = 2000;
 const READINESS_POLL_MS = 4000;
@@ -58,7 +64,7 @@ for (const name of VIEWS) {
 }
 const stage = h('div.stage.idle');
 views.player.append(stage);
-const bottomBar = android ? null : h('div.bottom-bar', null,
+const bottomBar = h('div.bottom-bar', null,
   h('span.rates', { title: 'Total download and upload speed of all torrents' }), h('span', { hidden: true }));
 if (bottomBar) document.getElementById('app').append(bottomBar);
 let readingRates = false;
@@ -69,6 +75,7 @@ function defaults() {
     playback: { defaultSpeed: 1, autoplayNext: true, resumePosition: true, optimizeQueue: false, keepCourseOrder: true, subtitlesByDefault: false },
     search: { hideAdult: true, preloadTopResult: false, resultsPerSearch: 100 },
     browse: { enabled: true, fetchInfo: true, region: 'US', metaService: 'https://torflix-meta.vercel.app' },
+    community: { service: 'https://torflix-social.vercel.app' },
     advanced: { debugOverlay: true },
   };
 }
@@ -83,6 +90,7 @@ const rail = new Rail(document.getElementById('rail'), {
   onNavigate: (view) => navigate(view),
   onBack: () => nav.back(),
   onForward: () => nav.forward(),
+  onPrototype: prototypeNotice ? () => prototypeNotice.show() : null,
   offline: offlineEnabled,
 });
 
@@ -90,9 +98,65 @@ const searchFor = (query, kind = 'all') => {
   nav.go({ view: 'search', searchId: null });
   searchView.search(query, { kind, replaceEntry: true });
 };
+/** Plays a member's post, and tells the community it was played (once a day counts). */
+function playPost(post) {
+  openLink(post.magnet, { infoHash: post.infoHash, play: true });
+  api.social('play', { id: post.id }).catch(() => {});
+}
+
+const communityView = new CommunityView(views.community, {
+  api,
+  onPlay: playPost,
+  onError,
+  onNotice: (message) => toast(message),
+});
+
+/** What every discussion (a title page's, the player's) needs of the app. */
+const discussionOpts = {
+  api,
+  onError,
+  onNotice: (message) => toast(message),
+  onJoin: () => navigate('community'),
+  onMember: (address) => {
+    navigate('community');
+    communityView.openProfile(address);
+  },
+};
+
+// Beside the player: what members say about the video that is playing.
+const discussionBody = h('div.discussion');
+const discussionPanel = h(
+  'aside.discussion-panel',
+  { 'aria-label': 'Discussion', hidden: true },
+  h('div.queue-head', null, h('h2', null, 'Discussion'), h('button.btn.icon-btn', { type: 'button', title: 'Hide the discussion', 'aria-label': 'Hide the discussion', onclick: () => toggleDiscussion(false) }, icon(ICONS.close, { size: 16 }))),
+  discussionBody,
+);
+views.player.append(discussionPanel);
+const playerDiscussion = new Discussion(discussionBody, discussionOpts);
+
+function showPlayerDiscussion() {
+  const info = state.playing?.info;
+  if (!info || discussionPanel.hidden) return;
+  const source = state.queue.items.find((i) => i.id === state.playing.itemId)?.source;
+  const name = info.torrentName || info.fileName;
+  playerDiscussion.show({
+    title: titleOf(name),
+    copy: /^[0-9a-f]{40}$/i.test(info.infoHash ?? '') ? { infoHash: info.infoHash.toLowerCase(), magnet: typeof source === 'string' && source.startsWith('magnet:') ? source : null, name } : null,
+  });
+}
+
+function toggleDiscussion(on = discussionPanel.hidden) {
+  discussionPanel.hidden = !on;
+  views.player.classList.toggle('with-discussion', on);
+  if (on) showPlayerDiscussion();
+}
+
 const browseView = new BrowseView(views.browse, {
   api,
-  onPlay: (tor) => playSource(Q.torrentSpec(tor)),
+  fetchArtwork: () => settings().browse.fetchInfo !== false,
+  onPlayPost: playPost,
+  onCommunity: () => navigate('community'),
+  onPlay: (tor) => playRecommended(Q.torrentSpec(tor)),
   onOpenTitle: (t) => openTitle(t, 'browse'),
   onSearch: searchFor,
   onError,
@@ -106,13 +170,22 @@ const titleView = new TitleView(views.title, {
   },
   prebufferTitles: () => settings().playback.prebufferTitles === true,
   fetchArtwork: () => settings().browse.fetchInfo !== false,
-  onPlay: (spec, start) => playSource(spec, start),
+  onPlay: playRecommended,
   onChooseFile: (t) => openLink(t.link, { infoHash: t.infoHash, choosePlay: true }),
   onDownload: offlineEnabled ? downloadOffline : null,
   onSearch: searchFor,
   onOpenTitle: (t) => openTitle(t, 'title'),
   browseTitles: () => browseView.allTitles(),
   onError,
+  onDiscussion: (el, name) => {
+    // Without Social the "Members' reviews" section goes too: the stylesheet hides it with
+    // :has(), which older browsers lack.
+    const section = el.closest('.title-social');
+    if (section) section.hidden = !settings().community?.service;
+    if (!settings().community?.service) return;
+    const title = titleNamed(name);
+    if (title) new Discussion(el, discussionOpts).show({ title, headings: false });
+  },
 });
 
 /** What the page that opened a title knew of it (a Browse title, a search result), by key. */
@@ -236,7 +309,7 @@ const filesView = new FilesView(views.files, {
 
 const settingsView = new SettingsView(views.settings, {
   api,
-  onCheckUpdates: api.checkForUpdates ? () => updates.check(true) : null,
+  onCheckUpdates: updates ? () => updates.check(true) : null,
   onChanged: applySettings,
   onViewDownloads: downloadsView ? () => nav.go({ view: 'downloads' }) : null,
   onError,
@@ -247,6 +320,7 @@ function applySettings(view, message) {
   const indexesChanged = indexScope(view.settings.search) !== indexScope(state.settings?.settings?.search);
   state.settings = view;
   settingsView.setView(view);
+  updateRail();
   browseView.setEnabled(view.settings.browse.enabled);
   browseView.setCatalogueSettings(view.settings);
   if (indexesChanged) {
@@ -264,22 +338,28 @@ const player = new Player(stage, {
   onEnded: () => onEnded(),
   onNext: () => playNext(),
   onPrev: () => playPrevious(),
+  onTop: (bar) => {
+    if (!settings().community?.service) return;
+    bar.append(h('button.btn.secondary.small.discussion-toggle', { type: 'button', title: 'Reviews and comments from Torflix Social', onclick: () => toggleDiscussion() }, 'Discussion'));
+  },
+  onUnplayable: (info) => {
+    const p = state.playing;
+    if (!p || p.info.streamId !== info.streamId) return false;
+    const item = state.queue.items.find((i) => i.id === p.itemId);
+    rememberPlayback(info, 'failed');
+    return item ? switchCopy(item, 'this player cannot decode it', state.queue, { undecodable: true, positionSecs: positionOf(info) }) : false;
+  },
+  onSwitchCopy: (info) => requestCopy(info),
+  onUndoCopy: () => copyRun.undo?.(),
   onNoData: (info) => {
     const p = state.playing;
     if (!p || p.info.streamId !== info.streamId) return;
     const item = state.queue.items.find((i) => i.id === p.itemId);
-    if (item) switchCopy(item, 'nothing arrived');
+    rememberPlayback(info, 'failed');
+    if (item) switchCopy(item, 'playback stalled', state.queue, { positionSecs: positionOf(info) });
   },
   onError,
   nextItem: () => Q.nextItem(state.queue, state.playing?.itemId ?? state.queue.current) ?? state.playing?.nextEpisode,
-  native,
-  // Back out of the TV's player: back to where Play was pressed; the stream stays open.
-  onLeave: () => {
-    if (currentView === 'player') {
-      if (nav.canBack) nav.back();
-      else nav.go({ view: 'library' });
-    }
-  },
 });
 
 function itemFor(torrent, file) {
@@ -323,11 +403,11 @@ function showView(entry) {
   if (leaving === 'library' && entry.view !== 'library') libraryView.focusFile = null;
   if (entry.view === 'library') libraryView.refresh(entry.file ?? null);
   if (entry.view === 'downloads') downloadsView?.refresh();
+  if (entry.view === 'community') communityView.show();
   if (entry.view === 'settings') settingsView.refresh();
-  if (entry.view === 'open' && !android) setTimeout(() => openView.focus(), 0);
-  // On Android, focusing the field immediately would open the on-screen keyboard.
-  if (entry.view === 'search' && !entry.searchId && !android) setTimeout(() => searchView.focus(), 0);
-  bottomBar?.classList.toggle('hidden', entry.view === 'player');
+  if (entry.view === 'open') setTimeout(() => openView.focus(), 0);
+  if (entry.view === 'search' && !entry.searchId) setTimeout(() => searchView.focus(), 0);
+  bottomBar.classList.toggle('hidden', entry.view === 'player');
   if (leaving === null || leaving === 'player') void refreshTransferBar();
   updateRail();
 }
@@ -341,6 +421,8 @@ function updateRail() {
     hasTorrent: state.torrents.length > 0,
     playing: state.playing !== null,
     upcoming: Q.upcoming(state.queue).length,
+    // Social switched off (or not in this edition): no Social page to go to.
+    social: Boolean(settings().community?.service),
   });
 }
 
@@ -470,6 +552,16 @@ function undoQueue(before, after) {
 
 // ----- playback -----
 
+function playRecommended(spec, start = null, explicit = false) {
+  if (!explicit && settings().playback.switchDeadCopies) {
+    const next = retryChoice(spec, start, () => [...titleView.knownTorrents(), ...browseView.knownTorrents()], settings().search.audioLanguage);
+    if (next) return playSource(Q.torrentSpec(next), {
+      ...start, pick: null, expectedEpisode: start?.episode ?? start?.pick, previousHash: spec.infoHash,
+    });
+  }
+  return playSource(spec, start);
+}
+
 function playHistory(item, offlineOnly) {
   const positionSecs = resumePosition(item);
   return playSource(item, { positionSecs, fromStart: item.completed === true && positionSecs === null, offlineOnly });
@@ -485,7 +577,7 @@ function playSource(spec, start = null) {
   // The Playing tab holds one video at a time. Playing the same video again keeps its item; an
   // episode in a season pack is always its own (which file it is is known only once the
   // torrent is).
-  const same = start?.pick ? null : Q.findItem(state.queue, spec);
+  const same = start?.pick || start?.expectedEpisode ? null : Q.findItem(state.queue, spec);
   const item = same ?? Q.makeItem(spec);
   return playItem(item, Q.queueForPlayback(state.queue, item), { start });
 }
@@ -503,16 +595,16 @@ async function playItem(item, queue = state.queue, { switching = false, start = 
   const seq = ++playSeq;
   const queueAtPress = state.queue;
   const pressedAt = performance.now();
+  if (!switching) void bridgePrompt?.offer();
   if (!switching) copyRun = { tried: new Set(), switches: 0, keep: start?.offlineOnly === true, toldNone: false, start };
+  if (start?.previousHash) copyRun.tried.add(start.previousHash.toLowerCase());
   if (item.infoHash) copyRun.tried.add(item.infoHash.toLowerCase());
   markBusy([item.source, item.infoHash], true);
-  const previous = start?.offlineOnly ? state.playing : null;
+  const previous = start?.offlineOnly || switching ? state.playing : null;
   state.opening = item.title;
   if (!previous) {
     stage.classList.remove('idle');
     nav.go({ view: 'player' });
-    // Prepare the TV early when this play will not replace a working offline session.
-    if (native) player.prepareNative(seq, item.title);
     showLoadingStage(item.title);
   }
   // No peer sending even the torrent's details in time: another copy may have live peers.
@@ -537,6 +629,8 @@ async function playItem(item, queue = state.queue, { switching = false, start = 
       positionSecs: start?.positionSecs ?? null,
       fromStart: start?.fromStart === true,
       offlineOnly: start?.offlineOnly === true,
+      replacing: switching || Boolean(start?.previousHash),
+      expectedEpisode: start?.expectedEpisode ?? null,
     });
     const info = await Promise.race([opening, switched]);
     if (replacement) return replacement;
@@ -547,10 +641,19 @@ async function playItem(item, queue = state.queue, { switching = false, start = 
     if (previous) {
       stage.classList.remove('idle');
       nav.go({ view: 'player' });
-      if (native) player.prepareNative(seq, item.title);
     }
     queue = Q.queueAfterOpening(queueAtPress, queue, state.queue, item.id);
-    const stillQueued = queue.items.some((row) => row.id === item.id);
+    // A season pack only identifies the file after opening. Keep an explicit
+    // playlist row in its original position instead of replacing it with a cursor.
+    const openingRow = queue.items.find((row) => row.id === item.id);
+    if (openingRow?.playbackOnly) {
+      const saved = queue.items.find((row) => !row.playbackOnly && row.infoHash === info.infoHash && row.fileIndex === info.fileIndex);
+      if (saved) {
+        queue = Q.removeItems(queue, [item.id]);
+        item = saved;
+      }
+    }
+    const stillQueued = Boolean(openingRow);
     copyRun.tried.add(info.infoHash.toLowerCase());
     // The same stream again (Play pressed twice, or a copy already playing): keep watching, no
     // reload; it is this item's now.
@@ -559,9 +662,7 @@ async function playItem(item, queue = state.queue, { switching = false, start = 
       if (stillQueued) await saveQueue(Q.setCurrent(queue, item.id));
       replace(stage, player.el);
       if (seq !== playSeq) return { state: 'superseded' };
-      if (native) {
-        if (player.resumeNative(seq)) state.playing.ended = false;
-      } else if (state.playing.ended || player.video.ended) {
+      if (state.playing.ended || player.video.ended) {
         state.playing.ended = false;
         player.resumeFrom(0);
       } else if (player.video.paused) player.togglePlay();
@@ -575,13 +676,16 @@ async function playItem(item, queue = state.queue, { switching = false, start = 
       torrentName: info.torrentName,
       sizeBytes: info.length,
     });
-    // An episode of a pack that was queued already: one row for it, the one playing.
+    // An explicit queue item can also resolve to a file already in the queue.
     const twins = patched.items.filter((i) => i.id !== item.id && i.infoHash === info.infoHash && i.fileIndex === info.fileIndex).map((i) => i.id);
-    if (twins.length > 0) patched = Q.removeItems(patched, twins);
+    if (stillQueued && twins.length > 0) patched = Q.removeItems(patched, twins);
     // Playing is set before the queue redraws, so its row says Playing, not Last played.
     state.playing = { info, itemId: item.id, ended: false };
+    // The discussion panel, if open, follows the video.
+    showPlayerDiscussion();
     // The video first; the queue is saved meanwhile.
     replace(stage, player.el);
+    if (switching) info.canUndoCopy = Boolean(copyRun.undo);
     player.load(info, seq);
     if (stillQueued) saveQueue(patched);
     updateRail();
@@ -590,10 +694,11 @@ async function playItem(item, queue = state.queue, { switching = false, start = 
   } catch (err) {
     if (replacement) return replacement;
     if (seq !== playSeq || err.kind === 'superseded') return { state: 'superseded' };
-    if (native && (!previous || opened)) player.cancelNative(seq);
     if (!previous || state.playing !== previous || opened) {
       state.playing = null;
-      showIdleStage(err.message);
+      updateRail();
+      // A browser tab can offer the app when it cannot reach a copy itself.
+      showIdleStage(err.message, api.platform === 'web' ? item : null);
     }
     onError(err);
     return { state: 'failed', kind: err.kind };
@@ -606,73 +711,116 @@ async function playItem(item, queue = state.queue, { switching = false, start = 
 /** A release name short enough for a toast. */
 const shortName = (name) => (name.length > 60 ? `${name.slice(0, 57)}…` : name);
 
-/**
- * The copy playing sent nothing in time: the next copy of the same film or episode that Browse
- * or a search knows about plays instead, in its place in the queue. A toast says so and offers
- * to go back; after a few copies, or with none left, the current one keeps trying.
- */
-function switchCopy(item, why, intended = state.queue) {
+function positionOf(info) {
+  const seconds = player.video.currentTime;
+  return seconds > 0 || player.firstFrameSeen ? seconds : info.resumePositionSecs;
+}
+
+function copyNotice(message) {
+  toast(message);
+}
+
+/** A manual request can look up more copies, including when Play came from Library. */
+async function requestCopy(info) {
+  const current = state.playing;
   const run = copyRun;
-  if (run.keep || !settings().playback.switchDeadCopies) return;
+  if (current?.info !== info || run.busy || run.searching) return;
+  const item = state.queue.items.find((i) => i.id === current.itemId);
+  if (!item) return copyNotice('This file is no longer in the queue.');
+  const attempt = (extra) => switchCopy(item, 'manual selection', state.queue, { manual: true, extra, positionSecs: positionOf(info) });
+  if (attempt()) return;
+  const title = titleOfResult({ title: item.torrentName ?? item.title });
+  if (!title) return copyNotice('Could not identify this title. Choose a copy in Search.');
+  run.searching = true;
+  copyNotice('Looking for another copy…');
+  try {
+    const { torrents } = await api.titleCopies(title, { season: info.episode?.season ?? episodeOf(info.filePath)?.season ?? title.season });
+    if (run !== copyRun || state.playing !== current || currentView !== 'player') return;
+    if (!attempt(torrents)) copyNotice('No other suitable copy found for this title.');
+  } catch {
+    if (run === copyRun) copyNotice('Could not look up other copies. Try again later.');
+  } finally {
+    run.searching = false;
+  }
+}
+
+/** Resolve the actual episode before ranking. Only replace the queue once the file opens. */
+function switchCopy(item, why, intended = state.queue, { undecodable = false, manual = false, positionSecs, extra = [] } = {}) {
+  const run = copyRun;
+  if (run.busy || (!manual && run.searching) || (!manual && (run.keep || run.switches >= MAX_SWITCHES || !settings().playback.switchDeadCopies))) return false;
   const name = item.torrentName ?? item.title;
-  if (item.infoHash) run.tried.add(item.infoHash.toLowerCase());
-  const next = run.switches < MAX_SWITCHES
-    ? otherCopies(name, [...browseView.knownTorrents(), ...titleView.knownTorrents(), ...searchView.knownResults()],
-      run.tried, run.start?.episode?.year, settings().search?.audioLanguage)[0]
-    : null;
-  if (!next) {
-    if (!run.toldNone) {
-      run.toldNone = true;
-      toast(run.switches > 0 ? `No copy has sent anything yet; still trying “${shortName(name)}”.` : `“${shortName(name)}” has sent nothing yet (${why}), and no other copy of it is known. Still trying.`, { ms: 8000 });
-    }
-    return;
-  }
-  let start = run.start;
+  const opened = state.playing?.itemId === item.id ? state.playing.info : null;
+  if (opened?.offlineOnly && !manual) return false;
   const identity = parseRelease(name);
-  const fileEpisode = item.fileIndex === null ? null : episodeOf(item.title);
-  if (!start?.pick && identity?.episode === null && (identity.kind === 'tv' || fileEpisode)) {
-    const opened = state.playing?.itemId === item.id ? state.playing.info : null;
-    const torrent = state.torrents.find((t) => t.infoHash === item.infoHash);
-    const path = opened?.filePath ?? torrent?.files.find((f) => f.index === item.fileIndex)?.path;
-    const pick = episodeOf(path) ?? fileEpisode;
-    if (!pick) {
-      run.keep = true;
-      toast('Still trying this copy. Choose an episode before switching season packs.');
-      return;
+  const torrent = state.torrents.find((t) => t.infoHash === item.infoHash);
+  const path = opened?.filePath ?? torrent?.files?.find((f) => f.index === item.fileIndex)?.path;
+  const episode = opened?.episode ?? run.start?.episode;
+  const pick = episodeOf(path) ?? run.start?.pick ?? episode ?? episodeOf(item.title) ?? episodeOf(name);
+  if (identity?.kind === 'tv' && !pick) return false;
+  if (pick && identity?.kind !== 'tv') return false;
+  if (item.infoHash) run.tried.add(item.infoHash.toLowerCase());
+  const candidates = [...browseView.knownTorrents(), ...titleView.knownTorrents(), ...searchView.knownResults(), ...extra];
+  const others = otherCopies(name, candidates, run.tried, episode?.year, settings().search?.audioLanguage, pick);
+  const decodes = (c) => c.quality.playable === 'plays' || (c.quality.playable === 'likely' && !/(x|h[ .]?)265|hevc/i.test(c.title));
+  const next = undecodable ? (others.find((c) => c.quality.playable === 'plays') ?? others.find(decodes)) : others[0];
+  if (!next) {
+    if (!manual && !undecodable && !run.toldNone) {
+      run.toldNone = true;
+      copyNotice('No other suitable copy is available. Still trying this one.');
     }
-    start = { ...start, pick };
-    run.start = start;
+    return false;
   }
+
+  const originalStart = { ...run.start, episode, pick };
+  if (Number.isFinite(positionSecs)) Object.assign(originalStart, { positionSecs, fromStart: positionSecs === 0 });
+  const start = { ...originalStart, offlineOnly: false, expectedEpisode: pick, pick: parseRelease(next.title)?.episode == null ? pick : null };
   const switchNumber = ++run.switches;
-  run.tried.add(next.infoHash.toLowerCase());
-  const before = state.queue;
   const hash = next.infoHash.toLowerCase();
-  // A copy already in the queue is played from its row; else the new copy takes the old one's
-  // place (where it was going, if not saved yet).
+  run.tried.add(hash);
+  const before = state.queue;
   const spec = Q.torrentSpec({ ...next, infoHash: hash });
-  const { original, replacement, queue } = Q.queueForCopy(before, intended, item, spec, { reuseQueued: !start?.pick });
-  // Only the dead copy stops: a video still playing while it was opening keeps playing.
-  if (state.playing?.itemId === item.id) stopPlayback();
-  saveQueue(queue);
-  toast(`“${shortName(name)}” sent nothing in ${NO_DATA_MS / 1000} seconds (${why}). Trying “${shortName(next.title)}”.`, {
-    ms: 12_000,
-    action: 'Undo',
-    onAction: () => {
-      if (copyRun !== run || copyRun.switches !== switchNumber) return;
-      // Back to the copy that was chosen, and no more switching for it.
-      const oldItems = [...before.items];
-      if (!oldItems.some((row) => row.id === item.id)) {
-        const at = queue.items.findIndex((row) => row.id === replacement.id);
-        oldItems.splice(at, 0, original);
-      }
-      const restored = undoQueue(Q.queueForPlayback({ ...before, items: oldItems }, original), queue);
-      if (!restored) return;
-      run.keep = true;
-      if (state.playing) stopPlayback();
-      playItem(original, restored, { switching: true, start });
-    },
-  });
-  return playItem(replacement, queue, { switching: true, start });
+  const { original, replacement, queue } = Q.queueForCopy(before, intended, item, spec, { reuseQueued: !pick });
+  const priorUndo = run.undo;
+  run.start = start;
+  const undo = () => {
+    if (copyRun !== run || run.busy || run.switches !== switchNumber || run.undo !== undo) return;
+    const oldItems = [...before.items];
+    if (!oldItems.some((row) => row.id === item.id)) {
+      const at = queue.items.findIndex((row) => row.id === replacement.id);
+      oldItems.splice(at, 0, original);
+    }
+    const prior = Q.queueForPlayback({ ...before, items: oldItems }, original);
+    const restored = state.playing ? Q.undoQueueChange(prior, queue, state.queue) : undoQueue(prior, queue);
+    if (!restored) return;
+    run.keep = true;
+    run.undo = null;
+    // Undo changes the source. Keep any playback or seek since the switch.
+    const current = state.playing?.info;
+    const seconds = current?.infoHash?.toLowerCase() === hash ? positionOf(current) : null;
+    run.start = Number.isFinite(seconds) && seconds >= 0
+      ? { ...originalStart, positionSecs: seconds, fromStart: seconds === 0 }
+      : originalStart;
+    return playItem(original, restored, { switching: true, start: run.start });
+  };
+  run.undo = undo;
+  if (!opened) saveQueue(queue);
+  if (opened) copyNotice('Checking another copy…');
+  const result = playItem(replacement, queue, { switching: true, start });
+  const finish = (outcome) => {
+    if (copyRun !== run || run.undo !== undo) return outcome;
+    run.busy = false;
+    if (outcome?.state === 'failed') {
+      run.start = originalStart;
+      run.undo = priorUndo;
+      run.switches--;
+      if (opened) copyNotice('Could not open this copy. Try Switch copy again.');
+    } else if (outcome?.state !== 'superseded') {
+      toast(`Switched to “${shortName(next.title)}” (${why}).`, { ms: 12_000, action: 'Undo', onAction: run.undo });
+    }
+    return outcome;
+  };
+  run.busy = Boolean(opened);
+  return result?.then ? result.then(finish) : finish(result);
 }
 
 function seriesNext(playing) {
@@ -737,7 +885,11 @@ function stopPlayback() {
   updateRail();
 }
 
-function showIdleStage(message = null) {
+/**
+ * The stage with nothing on it, and why. `offerApp`: a play a browser tab could not start,
+ * offered to Torflix on this computer (src/shared/app-link.js), with where to get it.
+ */
+function showIdleStage(message = null, offerApp = null) {
   stage.classList.add('idle');
   replace(
     stage,
@@ -746,7 +898,13 @@ function showIdleStage(message = null) {
       null,
       h('h2', null, 'Nothing playing'),
       h('p', null, message ?? 'Pick something on Browse, or search for a film, show, album, or lecture.'),
-      h('button.btn.primary', { type: 'button', onclick: () => navigate('search') }, 'Search'),
+      h(
+        'div.placeholder-actions',
+        null,
+        offerApp ? h('a.btn.primary', { href: appLink({ source: offerApp.source, infoHash: offerApp.infoHash }), title: 'Opens this torrent in Torflix on this computer' }, 'Play in the Torflix app') : null,
+        offerApp ? h('a.btn.secondary', { href: APP_URL, target: '_blank', rel: 'noopener' }, 'Get the app') : null,
+        h(offerApp ? 'button.btn.secondary' : 'button.btn.primary', { type: 'button', onclick: () => navigate('search') }, 'Search'),
+      ),
     ),
   );
 }
@@ -862,9 +1020,40 @@ api.on('open-torrent', (req) => {
   else if (req.kind === 'file' && req.value instanceof Uint8Array) openFile(req.value);
 });
 
-// Android playback and Back handling, with directional focus on televisions.
-if (native) api.on('native-player', (ev) => player.handleNative(ev));
-const androidNavigation = android ? startTv({ api, nav, exit: () => native?.exit(), tvLayout }) : null;
+let phoneNavigation;
+api.on('phone-remote-status', (status) => settingsView.setPhoneRemote(status));
+api.on('phone-command', async (request) => {
+  if (!request || request.expires <= Date.now()) return;
+  const { command } = request;
+  let handled = false;
+  try {
+    if (command === 'playItem') {
+      const playback = playHistory(request.item, request.offline);
+      handled = true;
+      void playback.then(
+        (result) => api.phoneRemoteAck(request.id, true, result),
+        () => api.phoneRemoteAck(request.id, true, { state: 'failed' }),
+      ).catch(() => {});
+    } else if (command === 'browse') {
+      if (settings().browse.enabled) navigate('browse');
+      else nav.go({ view: 'search' });
+      handled = true;
+    } else if (request.streamId !== undefined) {
+      if (currentView !== 'player' && (command === 'play' || command === 'playPause') && state.playing?.info.streamId === request.streamId) {
+        nav.go({ view: 'player' });
+        handled = await player.phoneCommand({ ...request, command: 'play' });
+      } else handled = await player.phoneCommand(request);
+    } else {
+      phoneNavigation ??= startPhoneNavigation({ nav });
+      handled = phoneNavigation.command(command);
+    }
+  } catch (error) {
+    onError(error);
+  } finally {
+    api.phoneRemoteAck(request.id, handled).catch(() => {});
+  }
+});
+
 // ----- keyboard, mouse, drag and drop -----
 
 document.addEventListener('keydown', (e) => {
@@ -934,9 +1123,9 @@ window.addEventListener('drop', async (e) => {
   showIdleStage();
   await refreshTorrents();
   showView(nav.current);
-  if (tvLayout) androidNavigation.ensureFocus();
   api.rendererReady().catch(() => {});
-  if (!android && api.checkForUpdates) {
+  prototypeNotice?.offer();
+  if (updates) {
     void updates.check();
     setInterval(() => { if (!document.hidden) void updates.check(); }, 24 * 60 * 60 * 1000);
   }
