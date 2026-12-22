@@ -31,7 +31,7 @@ import { toWire, fromWire, hasToken, matchesToken } from './bridge.js';
 import { storageCache, volumeResumeDir } from './volume-cache.js';
 import { AUDIO_LANGUAGE_CHOICES } from '../shared/languages.js';
 import { INDEX_PROVIDERS } from '../shared/index-providers.js';
-import { BROWSE_GENRES, FIRST_RELEASE_YEAR, matchesBrowseFilters } from '../shared/browse-filters.js';
+import { BROWSE_GENRES, FIRST_RELEASE_YEAR } from '../shared/browse-filters.js';
 import { tvCopies } from './tv-copies.js';
 import { createImages } from './images.js';
 
@@ -119,14 +119,9 @@ async function main() {
     openExternal: async () => {},
   });
   commands.tvSearchOptions = () => ({ languages: AUDIO_LANGUAGE_CHOICES, providers: INDEX_PROVIDERS });
-  commands.tvFilters = () => ({ genres: BROWSE_GENRES, firstYear: FIRST_RELEASE_YEAR });
-  commands.tvTitles = async (filters) => {
-    const { rows } = await ctx.browse.rows({});
-    const titles = new Map();
-    for (const row of rows) {
-      for (const item of row.items) if (matchesBrowseFilters(item, filters)) titles.set(item.key, item);
-    }
-    return { items: [...titles.values()].sort((a, b) => b.seeders - a.seeders) };
+  commands.tvFilters = async () => {
+    const { categories, genres } = await commands.browseFilters();
+    return { categories, genres: [...new Set([...BROWSE_GENRES, ...genres])].sort(), firstYear: FIRST_RELEASE_YEAR };
   };
   commands.tvCopies = (request) => tvCopies(ctx, request);
   const cacheContext = { cache: ctx.cache, dataDir, downloadDir: ctx.downloadDir };

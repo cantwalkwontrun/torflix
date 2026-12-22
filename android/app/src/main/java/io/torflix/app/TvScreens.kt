@@ -493,6 +493,12 @@ private class FilterScreen(app: TvShell) : ListScreen(app) {
         call("tvFilters", emptyList(), { value ->
             loading = false
             val options = value as? JSONObject
+            options.arr("categories")?.let { list ->
+                for (i in 0 until list.length()) {
+                    val pair = list.optJSONArray(i) ?: continue
+                    kinds[pair.getString(1)] = pair.getInt(0).toString()
+                }
+            }
             options.arr("genres")?.let { list ->
                 for (i in 0 until list.length()) genres[list.getString(i)] = list.getString(i)
             }
@@ -526,7 +532,10 @@ private class FilterScreen(app: TvShell) : ListScreen(app) {
         choose("Genre", genres, genre) { genre = it }
         choose("Release year", years, year) { year = it }
         entries.add(Entry("Show titles", "Most seeded first", "ok") {
-            filters.put("year", years[year]).put("genre", genres[genre]).put("kind", kinds[category])
+            val kind = kinds[category] ?: ""
+            val index = kind.toIntOrNull()
+            filters.put("year", years[year]).put("genre", genres[genre])
+                .put("kind", if (index == null) kind else "").put("category", index ?: 0)
             app.push(ResultsScreen(app, JSONObject(filters.toString())))
         })
         app.redraw()
@@ -536,39 +545,52 @@ private class FilterScreen(app: TvShell) : ListScreen(app) {
 private class ResultsScreen(app: TvShell, private val request: JSONObject) : ListScreen(app) {
     override val crumb = "Filtered titles"
     override val empty = "No matching titles."
-    private val keys = ArrayList<String>()
+    private val id = java.util.UUID.randomUUID().toString()
+    private var page = 0
 
-    private val refresh = GenreRefresh({ run ->
-        app.postDelayed({ if (!closed) run() }, 350L)
-    }, ::enter)
-
-    override fun onEvent(name: String, payload: Any?) {
-        if (name == "title-meta" && request.optString("genre").isNotEmpty()) refresh.metadataChanged()
+    override fun leave() {
+        app.call("browseCatalogue", listOf(JSONObject().put("cancel", id)))
     }
+
+    private val seen = HashSet<String>()
 
     override fun enter() {
         if (loading) return
-        refresh.start()
         loading = true
         message = null
-        call("tvTitles", listOf(request), { value ->
+        request.put("id", id).put("page", page).put("prefetch", true)
+        call("browseCatalogue", listOf(request), { value ->
             loading = false
             val result = value as? JSONObject
-            val selected = keys.getOrNull(focus)
-            entries.clear()
-            keys.clear()
-            focus = 0
             for (item in result.arr("items").objects()) {
                 val key = item.str("key") ?: continue
-                if (key == selected) focus = entries.size
-                keys.add(key)
+                if (!seen.add(key)) continue
                 val title = item.obj("meta").str("title") ?: item.str("title") ?: key
                 val label = listOfNotNull(item.str("year"), item.str("kind"), item.str("seeders")?.plus(" seeders")).joinToString(" · ")
                 entries.add(Entry(title, label, null) { app.push(TitleScreen(app, item)) })
             }
-            refresh.finish()
+            if (result.yes("partial")) {
+                message = "Some results are missing. Retry this page."
+            } else {
+                page++
+                request.put("cursor", result?.opt("cursor"))
+            }
+            if (result.yes("partial") || result.yes("hasMore")) {
+                entries.add(Entry(if (result.yes("partial")) "Retry page" else "Load more", "", null) {
+                    if (!loading) {
+                        entries.removeAt(entries.lastIndex)
+                        focus = max(0, entries.size - 1)
+                        enter()
+                    }
+                })
+            }
             app.redraw()
-        }, { loading = false; refresh.finish(); message = it.message; app.redraw() })
+        }, {
+            loading = false
+            message = it.message
+            entries.add(Entry("Retry", "", null) { entries.removeAt(entries.lastIndex); enter() })
+            app.redraw()
+        })
     }
 }
 
