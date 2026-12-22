@@ -29,9 +29,12 @@ export class LibraryView {
     const request = ++this.historyRequest;
     void this.refreshOffline();
     try {
-      const items = await this.api.libraryItems();
+      const [items, history] = await Promise.all([this.api.libraryItems(), this.api.continueHistory?.()]);
       if (request !== this.historyRequest) return;
       this.items = items;
+      this.peerPositions = new Map((history ?? []).filter((row) => row.infoHash && Number.isFinite(row.peerPositionSecs))
+        .map((row) => [fileKey(row), row.peerPositionSecs]));
+      this.hasSyncedHistory = Boolean(history?.length);
       this.renderList();
     } catch (err) {
       if (request === this.historyRequest) this.onError(err);
@@ -118,7 +121,7 @@ export class LibraryView {
   }
 
   updateClearMessage() {
-    this.clearMessage.textContent = 'Clear watch history and saved resume positions from this device? Your downloads will stay here.';
+    this.clearMessage.textContent = 'Clear watch history and saved resume positions from this device? Your downloads will stay here. New progress from a paired device can sync again.';
   }
 
   setPlaybackQueue(queue) {
@@ -146,7 +149,7 @@ export class LibraryView {
     const row = this.list.contains(focused) && focused.closest('[data-file]');
     const oldIndex = row ? [...this.list.querySelectorAll('[data-file]')].indexOf(row) : -1;
     const action = row ? [...row.querySelectorAll('button')].indexOf(focused) : -1;
-    this.clearButton.disabled = this.items.length === 0;
+    this.clearButton.disabled = this.items.length === 0 && !this.hasSyncedHistory;
     this.empty.hidden = Boolean(this.items.length || this.ready.length || !this.queueSection.hidden);
     this.updateClearMessage();
     if (!this.items.length && !this.ready.length) {
@@ -189,6 +192,9 @@ export class LibraryView {
     const lastActivity = watch?.lastPlayedAtSecs ?? watch?.updatedAtSecs;
     const date = new Date((lastActivity ?? NaN) * 1000);
     if (Number.isFinite(date.getTime())) details.push(`${watch.lastPlayedAtSecs ? 'Last played' : 'Last activity'} ${historyDate.format(date)}`);
+    const peer = this.peerPositions?.get(fileKey(it));
+    const otherPosition = Number.isFinite(peer) && Math.abs(peer - (it.positionSecs ?? 0)) >= 10 &&
+      resumePosition({ positionSecs: peer, durationSecs: it.durationSecs }) !== null;
     const offlineLabel = canResume ? 'Continue offline' : 'Play offline';
     const historyLabel = canResume ? 'Continue' : it.completed ? 'Play again' : 'Play';
     const bar = h('div.bar.watched', { style: { width: `${it.completed && !canResume ? 100 : pct}%` } });
@@ -203,6 +209,9 @@ export class LibraryView {
         'div.actions',
         null,
         h('button.btn.primary.small', { type: 'button', onclick: () => this.onPlay(it, offline) }, icon(ICONS.play, { size: 14, cls: 'fill' }), offline ? offlineLabel : historyLabel),
+        otherPosition ? h('button.btn.secondary.small', {
+          type: 'button', onclick: () => this.onPlay({ ...it, positionSecs: peer, replaying: true }, offline),
+        }, `Other device · ${formatTime(peer)}`) : null,
         watch ? h(
           'button.btn.icon-btn',
           {

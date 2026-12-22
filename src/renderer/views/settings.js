@@ -1,11 +1,21 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // The Settings page: playback, storage, bandwidth and seeding, search, network, advanced, about.
 
-import { h, replace, prefersReducedMotion } from '../lib/dom.js';
+import { h, replace, icon, ICONS, prefersReducedMotion } from '../lib/dom.js';
 import { ChoiceField, choosingWithin } from '../lib/choice-menu.js';
 import { formatBytes } from '../../shared/format.js';
 import { AUDIO_LANGUAGE_CHOICES } from '../../shared/languages.js';
 import { INDEX_PROVIDERS, indexEnabled } from '../../shared/index-providers.js';
+import { WatchSyncView } from './watch-sync.js';
+
+const GROUPS = [
+  ['All', ICONS.browse, []],
+  ['Playback', ICONS.player, ['Playback']],
+  ['Downloads & storage', ICONS.download, ['Storage', 'Bandwidth and seeding']],
+  ['Search', ICONS.search, ['Search', 'Browse']],
+  ['Connectivity', ICONS.external, ['Continue watching sync', 'Phone remote', 'Network', 'Share to TVs', 'Bridge', 'Social']],
+  ['About', ICONS.info, ['About', 'Advanced']],
+];
 
 /** What turning the metadata service back on sets (the main process' default). */
 const DEFAULT_META_SERVICE = 'https://torflix-meta.vercel.app';
@@ -42,6 +52,7 @@ export class SettingsView {
     this.onError = onError;
     this.onCheckUpdates = onCheckUpdates;
     this.onViewDownloads = onViewDownloads;
+    this.watchSync = api.watchSyncStatus ? new WatchSyncView(api) : null;
     this.view = null;
     this.info = null;
     this.usage = null;
@@ -83,6 +94,10 @@ export class SettingsView {
     this.render();
   }
 
+  setWatchSync(status) {
+    this.watchSync?.setStatus(status);
+  }
+
   async refresh() {
     const request = ++this.refreshRequest;
     const before = this.view;
@@ -91,6 +106,7 @@ export class SettingsView {
       if (request !== this.refreshRequest) return;
       this.info = info;
       this.api.phoneRemoteStatus?.().then((status) => this.setPhoneRemote(status)).catch(this.onError);
+      this.api.watchSyncStatus?.().then((status) => this.setWatchSync(status)).catch(this.onError);
       const currentRead = view.revision === undefined ? this.view === before : view.revision >= (this.view?.revision ?? -1);
       if (currentRead) this.view = view;
       this.render();
@@ -280,6 +296,16 @@ export class SettingsView {
     if (error) error.textContent = message;
   }
 
+  selectGroup(group) {
+    this.group = group;
+    for (const button of this.root.querySelectorAll('.settings-groups button')) {
+      button.setAttribute('aria-pressed', String(button.dataset.group === group));
+    }
+    for (const section of this.root.querySelectorAll('.settings-section')) {
+      section.hidden = group !== 'All' && section.dataset.group !== group;
+    }
+  }
+
   applySearch({ navigate = false } = {}) {
     const query = this.searchText.trim().toLocaleLowerCase();
     const sections = [...this.root.querySelectorAll('.settings-section')];
@@ -397,7 +423,10 @@ export class SettingsView {
         onClose: () => { if (this.renderPending) queueMicrotask(() => this.render()); },
       }).button, { controlClass: 'settings-field-input' });
     const defaultSpeeds = [...new Set([...SPEEDS, s.playback.defaultSpeed])].sort((a, b) => a - b);
-    const section = (title, ...children) => h('section.settings-section', null, h('h3', null, title), children);
+    const section = (title, ...children) => {
+      const [group, symbol] = GROUPS.find(([, , titles]) => titles.includes(title)) ?? GROUPS[0];
+      return h('section.settings-section', { dataset: { group } }, h('h3', null, icon(symbol), title), children);
+    };
 
     const warnings = this.view.warnings.length > 0 ? h('div.notice', null, this.view.warnings.map((w) => h('div', null, w))) : null;
     const restart = this.view.restartRequired.length > 0 ? h('div.notice', null, 'Some changes apply after Torflix restarts: ', this.view.restartRequired.join(', ')) : null;
@@ -412,10 +441,20 @@ export class SettingsView {
         'section.page.settings-page',
         { 'aria-labelledby': 'settings-heading' },
         h('h2#settings-heading', { tabindex: '-1' }, 'Settings'),
+        h('div.settings-groups', { role: 'group', 'aria-label': 'Settings categories' },
+          GROUPS.map(([group, symbol]) => h('button.btn.small', {
+            type: 'button', dataset: { group },
+            onclick: () => {
+              this.searchText = '';
+              this.root.querySelector('#settings-search').value = '';
+              this.selectGroup(group);
+              this.applySearch();
+            },
+          }, icon(symbol, { size: 17 }), group))),
         h('div.settings-search', { role: 'search' },
           h('label', { for: 'settings-search' }, 'Search settings'),
           h('input', { id: 'settings-search', type: 'search', value: this.searchText, placeholder: 'Find a setting',
-            oninput: (event) => { this.searchText = event.target.value; this.searchIndex = 0; this.searchNavigated = false; this.applySearch(); },
+            oninput: (event) => { this.selectGroup('All'); this.searchText = event.target.value; this.searchIndex = 0; this.searchNavigated = false; this.applySearch(); },
             onkeydown: (event) => {
               if (event.key === 'Enter') {
                 event.preventDefault();
@@ -446,6 +485,7 @@ export class SettingsView {
           ),
           toggle('playback.switchDeadCopies', 'Smart Playback', 'Try another copy after prolonged buffering or freezing. For sound problems, use Audio tracks or Switch copy in the player. Offline playback stays local.', s.playback.switchDeadCopies, (v) => this.update({ playback: { switchDeadCopies: v } })),
         ),
+        this.watchSync && section('Continue watching sync', this.watchSync.el),
         section(
           'Storage',
           h(
@@ -741,6 +781,7 @@ export class SettingsView {
         ),
       ),
     );
+    this.selectGroup(this.group ?? 'All');
     this.applySearch();
     let nextFocus = focused && document.getElementById(focused);
     if (!nextFocus && (focused === 'phone-forget' || focused?.startsWith('phone-forget-'))) {

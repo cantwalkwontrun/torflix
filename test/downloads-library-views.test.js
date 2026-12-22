@@ -53,6 +53,22 @@ test('Library merges matching history into verified downloads and confirms histo
   assert.equal(document.activeElement, view.heading);
 });
 
+test('Library offers history clearing when all visible progress came from the paired device', async () => {
+  let history = [{ title: 'Synced film', positionSecs: 210 }];
+  const view = new LibraryView(new Element('main'), {
+    api: {
+      libraryItems: async () => [], continueHistory: async () => history,
+      libraryClear: async () => { history = []; },
+    },
+    onError: assert.fail,
+  });
+  await view.refresh();
+  assert.equal(view.clearButton.disabled, false);
+  view.clearButton.events.click();
+  await view.confirmation.querySelectorAll('button')[1].events.click();
+  assert.equal(view.clearButton.disabled, true);
+});
+
 test('Continue offline resumes a partial rewatch and Play again starts from the beginning', async () => {
   const source = readFileSync(new URL('../src/renderer/app.js', import.meta.url), 'utf8');
   const playHistory = source.match(/^function playHistory\([\s\S]*?^\}/m)[0];
@@ -288,4 +304,19 @@ test('finished downloads open Library, where playlist controls never create tran
   libraryPage.queueList.querySelector('button').events.click();
   assert.deepEqual(legacy, ['old']);
   assert.deepEqual([...page.rows.keys()], ['ready']);
+});
+
+test('Library offers both positions without turning an offline choice into a stream', async () => {
+  const item = { infoHash: 'a'.repeat(40), fileIndex: 0, title: 'Film', source: 'cached', positionSecs: 900, durationSecs: 2400 };
+  const plays = [];
+  const view = new LibraryView(new Element('main'), {
+    api: { libraryItems: async () => [item], continueHistory: async () => [{ ...item, peerPositionSecs: 15 }],
+      offlineItems: async () => [{ ...item, progress: { state: 'complete' } }] },
+    onPlay: (file, offline) => plays.push([file.positionSecs, offline]), onError: assert.fail,
+  });
+  await view.refresh();
+  const buttons = view.list.querySelectorAll('button');
+  buttons[0].events.click();
+  buttons[1].events.click();
+  assert.deepEqual(plays, [[900, true], [15, true]]);
 });
